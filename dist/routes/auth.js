@@ -66,11 +66,33 @@ function withTimeout(promise, ms, label) {
             .catch((err) => { clearTimeout(timer); reject(err); });
     });
 }
+// Funzione helper: esegue la query Firestore per il login con retry automatico
+// in caso di PERMISSION_DENIED (token OAuth2 scaduto)
+function queryAdminsByUsername(username) {
+    return __awaiter(this, void 0, void 0, function* () {
+        try {
+            return yield withTimeout(firebase_1.db.collection("admins").where("username", "==", username).get(), 15000, "Firestore query admins");
+        }
+        catch (err) {
+            // Se è un errore di autenticazione Firestore, tenta il recovery
+            if ((0, firebase_1.isPermissionDenied)(err)) {
+                console.warn("⚠️ Firestore auth scaduta, tentativo recovery...");
+                const recovered = yield (0, firebase_1.recoverFirestoreAuth)();
+                if (recovered) {
+                    console.log("🔄 Recovery riuscito, riprovo la query...");
+                    return yield withTimeout(firebase_1.db.collection("admins").where("username", "==", username).get(), 15000, "Firestore query admins (retry dopo recovery)");
+                }
+                console.error("❌ Recovery fallito");
+            }
+            throw err; // Rilancia se non è PERMISSION_DENIED o se recovery fallito
+        }
+    });
+}
 // Endpoint di login
 router.post("/login", (req, res) => __awaiter(void 0, void 0, void 0, function* () {
     const { username, password } = req.body;
     try {
-        const snapshot = yield withTimeout(firebase_1.db.collection("admins").where("username", "==", username).get(), 15000, "Firestore query admins");
+        const snapshot = yield queryAdminsByUsername(username);
         if (snapshot.empty)
             return res.status(401).json({ error: "Nessun utente" });
         const userDoc = snapshot.docs[0];

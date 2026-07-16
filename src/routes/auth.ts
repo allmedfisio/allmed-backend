@@ -2,7 +2,7 @@ import express from "express";
 import { Request, Response, NextFunction } from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
-import { db } from "../firebase";
+import { db, isPermissionDenied, recoverFirestoreAuth } from "../firebase";
 import * as admin from "firebase-admin";
 
 const router = express.Router();
@@ -21,15 +21,39 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
-// Endpoint di login
-router.post("/login", async (req: any, res: any) => {
-  const { username, password } = req.body;
+// Funzione helper: esegue la query Firestore per il login con retry automatico
+// in caso di PERMISSION_DENIED (token OAuth2 scaduto)
+async function queryAdminsByUsername(username: string) {
   try {
-    const snapshot = await withTimeout(
+    return await withTimeout(
       db.collection("admins").where("username", "==", username).get(),
       15000,
       "Firestore query admins"
     );
+  } catch (err: any) {
+    // Se è un errore di autenticazione Firestore, tenta il recovery
+    if (isPermissionDenied(err)) {
+      console.warn("⚠️ Firestore auth scaduta, tentativo recovery...");
+      const recovered = await recoverFirestoreAuth();
+      if (recovered) {
+        console.log("🔄 Recovery riuscito, riprovo la query...");
+        return await withTimeout(
+          db.collection("admins").where("username", "==", username).get(),
+          15000,
+          "Firestore query admins (retry dopo recovery)"
+        );
+      }
+      console.error("❌ Recovery fallito");
+    }
+    throw err; // Rilancia se non è PERMISSION_DENIED o se recovery fallito
+  }
+}
+
+// Endpoint di login
+router.post("/login", async (req: any, res: any) => {
+  const { username, password } = req.body;
+  try {
+    const snapshot = await queryAdminsByUsername(username);
     if (snapshot.empty) return res.status(401).json({ error: "Nessun utente" });
     const userDoc = snapshot.docs[0];
     const user = userDoc.data();

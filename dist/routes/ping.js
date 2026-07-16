@@ -21,11 +21,10 @@ function setupPingRoutes(io) {
     router.get("/", (req, res) => __awaiter(this, void 0, void 0, function* () {
         res.status(200).send("pong");
     }));
-    // Health check con test Firestore
+    // Health check con test Firestore + auto-recovery su auth scaduta
     router.get("/health", (req, res) => __awaiter(this, void 0, void 0, function* () {
         try {
             const t0 = Date.now();
-            // Test: proviamo a leggere un documento qualunque da 'admins'
             const snapshot = yield firebase_1.db.collection("admins").limit(1).get();
             const firestoreMs = Date.now() - t0;
             res.json({
@@ -40,6 +39,13 @@ function setupPingRoutes(io) {
         }
         catch (err) {
             console.error("[HEALTH] /ping/health Firestore error:", err.message, err.code);
+            // Se è PERMISSION_DENIED, tenta recovery automatico
+            if ((0, firebase_1.isPermissionDenied)(err)) {
+                console.warn("[HEALTH] Rilevato PERMISSION_DENIED, avvio recovery...");
+                (0, firebase_1.recoverFirestoreAuth)().then((ok) => {
+                    console.log("[HEALTH] Recovery", ok ? "riuscito ✅" : "fallito ❌");
+                });
+            }
             res.status(503).json({
                 status: "error",
                 firestore: {
