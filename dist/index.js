@@ -14,9 +14,8 @@ const ping_1 = require("./routes/ping");
 const auth_1 = __importDefault(require("./routes/auth"));
 const firebase_1 = require("./firebase");
 const ticket_1 = require("./routes/ticket");
-const business_analytics_1 = require("./routes/business-analytics");
-const professional_compensations_1 = require("./routes/professional-compensations");
 const whatsapp_1 = require("./routes/whatsapp");
+const marketing_1 = require("./routes/marketing");
 const path_1 = __importDefault(require("path"));
 dotenv_1.default.config();
 const app = (0, express_1.default)();
@@ -54,9 +53,8 @@ app.use("/patients", (0, patients_1.setupPatientRoutes)(io));
 app.use("/doctors", (0, doctors_1.setupDoctorRoutes)(io));
 app.use("/auth", auth_1.default);
 app.use("/ticket", (0, ticket_1.setupTicketRoutes)(io));
-app.use("/business-analytics", (0, business_analytics_1.setupBusinessAnalyticsRoutes)());
-app.use("/professional-compensations", (0, professional_compensations_1.setupCompensationsRoutes)());
 app.use("/whatsapp", (0, whatsapp_1.setupWhatsappRoutes)());
+app.use("/", (0, marketing_1.setupMarketingRoutes)()); // /r/:trackingId (pubblico) e /marketing/stats (protetto)
 app.use("/ping", (0, ping_1.setupPingRoutes)(io));
 // Evento WebSocket quando un client si connette
 io.on("connection", (socket) => {

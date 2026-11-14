@@ -9,8 +9,6 @@ import { setupPingRoutes } from "./routes/ping";
 import authRoutes from "./routes/auth";
 import { db } from "./firebase";
 import { setupTicketRoutes } from "./routes/ticket";
-import { setupBusinessAnalyticsRoutes } from "./routes/business-analytics";
-import { setupCompensationsRoutes } from "./routes/professional-compensations";
 import { setupWhatsappRoutes } from "./routes/whatsapp";
 import { setupMarketingRoutes } from "./routes/marketing";
 import path from "path";
@@ -60,8 +58,6 @@ app.use("/patients", setupPatientRoutes(io));
 app.use("/doctors", setupDoctorRoutes(io));
 app.use("/auth", authRoutes);
 app.use("/ticket", setupTicketRoutes(io));
-app.use("/business-analytics", setupBusinessAnalyticsRoutes());
-app.use("/professional-compensations", setupCompensationsRoutes());
 app.use("/whatsapp", setupWhatsappRoutes());
 app.use("/", setupMarketingRoutes()); // /r/:trackingId (pubblico) e /marketing/stats (protetto)
 app.use("/ping", setupPingRoutes(io));
