@@ -14,10 +14,49 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.setupPatientRoutes = setupPatientRoutes;
 const express_1 = __importDefault(require("express"));
+const zod_1 = require("zod");
 const auth_1 = require("./auth");
 const firebase_1 = require("../firebase");
 const router = express_1.default.Router();
-function setupPatientRoutes(io) {
+const patientStatus = zod_1.z.enum([
+    "prenotato",
+    "in_attesa",
+    "in_visita",
+    "completato",
+    "in_archivio",
+]);
+const createPatientSchema = zod_1.z
+    .object({
+    full_name: zod_1.z.string().trim().min(1).max(200),
+    assigned_doctor: zod_1.z.string().trim().min(1).max(200),
+    appointment_time: zod_1.z.string().trim().min(1).max(50),
+    status: patientStatus,
+    phone: zod_1.z.string().trim().max(30).optional(),
+})
+    .strict();
+const updatePatientSchema = zod_1.z
+    .object({
+    full_name: zod_1.z.string().trim().min(1).max(200).optional(),
+    assigned_doctor_name: zod_1.z.string().trim().min(1).max(200).optional(),
+    appointment_time: zod_1.z.string().trim().min(1).max(50).optional(),
+    phone: zod_1.z.string().trim().max(30).optional(),
+})
+    .strict();
+const bulkPatientSchema = zod_1.z
+    .object({
+    full_name: zod_1.z.string().trim().min(1).max(200),
+    appointment_time: zod_1.z.string().trim().min(1).max(50),
+    assigned_doctor: zod_1.z.string().trim().max(200).optional(),
+    status: patientStatus.optional(),
+    phone: zod_1.z.string().trim().max(30).optional(),
+})
+    .strict();
+const bulkSchema = zod_1.z
+    .object({
+    data: zod_1.z.array(bulkPatientSchema).min(1).max(500),
+})
+    .strict();
+function setupPatientRoutes() {
     const patientsRef = firebase_1.db.collection("patients");
     // Funzione per ottenere il prossimo numero progressivo
     function getNextNumber() {
@@ -32,147 +71,101 @@ function setupPatientRoutes(io) {
             return max + 1;
         });
     }
-    // Aggiungere un nuovo paziente
-    router.post("/", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
-        var _a;
-        try {
-            const { full_name, assigned_doctor, appointment_time, status, phone } = req.body;
-            if (!full_name || !assigned_doctor || !appointment_time || !status) {
-                return res.status(400).json({
-                    error: "Nome, medico, orario appuntamento e status sono obbligatori",
-                });
-            }
-            // Cerca il medico per ID o per nome
+    function resolveDoctor(assignedDoctor) {
+        return __awaiter(this, void 0, void 0, function* () {
+            var _a;
             let doctorId;
-            let doctorName = assigned_doctor;
-            let doctorDoc = yield firebase_1.db
+            let doctorName = assignedDoctor;
+            const doctorDoc = yield firebase_1.db
                 .collection("doctors")
-                .doc(assigned_doctor)
+                .doc(assignedDoctor)
                 .get();
             if (doctorDoc.exists) {
-                // È un ID valido
-                doctorId = assigned_doctor;
-                doctorName = ((_a = doctorDoc.data()) === null || _a === void 0 ? void 0 : _a.name) || assigned_doctor;
+                doctorId = assignedDoctor;
+                doctorName = ((_a = doctorDoc.data()) === null || _a === void 0 ? void 0 : _a.name) || assignedDoctor;
+                return { doctorId, doctorName };
             }
-            else {
-                // Non è un ID, proviamo per nome
-                const doctorByName = yield firebase_1.db
-                    .collection("doctors")
-                    .where("name", "==", assigned_doctor)
-                    .limit(1)
-                    .get();
-                if (!doctorByName.empty) {
-                    // Trovato per nome
-                    doctorId = doctorByName.docs[0].id;
-                    doctorName = doctorByName.docs[0].data().name;
-                }
-                else {
-                    // Non trovato - mantieni il nome come stringa (per pazienti prenotati con medici non attivi)
-                    doctorName = assigned_doctor;
-                }
+            const doctorByName = yield firebase_1.db
+                .collection("doctors")
+                .where("name", "==", assignedDoctor)
+                .limit(1)
+                .get();
+            if (!doctorByName.empty) {
+                doctorId = doctorByName.docs[0].id;
+                doctorName = doctorByName.docs[0].data().name;
             }
+            return { doctorId, doctorName };
+        });
+    }
+    // Aggiungere un nuovo paziente
+    router.post("/", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
+        const parsed = createPatientSchema.safeParse(req.body);
+        if (!parsed.success) {
+            return res.status(400).json({ error: "Dati paziente non validi" });
+        }
+        try {
+            const { full_name, assigned_doctor, appointment_time, status, phone } = parsed.data;
+            const { doctorId, doctorName } = yield resolveDoctor(assigned_doctor);
             const assigned_number = yield getNextNumber();
-            // Costruisci il paziente in base allo status
             const newPatient = Object.assign({ full_name,
-                assigned_number, appointment_time: appointment_time, status, assigned_doctor_name: doctorName }, (phone && { phone }));
-            // Se status è in_attesa, aggiungi anche l'ID
+                assigned_number,
+                appointment_time,
+                status, assigned_doctor_name: doctorName }, (phone ? { phone } : {}));
             if (status === "in_attesa" && doctorId) {
                 newPatient.assigned_doctor_id = doctorId;
             }
             const docRef = yield patientsRef.add(newPatient);
-            // ✨ invia solo il nuovo paziente
-            io.emit("patientChanged", Object.assign({ id: docRef.id, full_name: newPatient.full_name, assigned_number: newPatient.assigned_number, appointment_time: newPatient.appointment_time, status: newPatient.status, assigned_doctor_name: newPatient.assigned_doctor_name }, (newPatient.assigned_doctor_id && {
-                assigned_doctor_id: newPatient.assigned_doctor_id,
-            })));
+            // Il listener Firestore centralizzato (realtime.ts) propaga
+            // ai client solo i campi previsti per il loro ruolo.
             res.status(201).json(Object.assign({ id: docRef.id }, newPatient));
         }
         catch (error) {
-            console.error("Errore POST paziente:", error);
+            console.error("[PATIENTS] Errore creazione paziente");
             res.status(500).json({ error: "Errore creazione paziente" });
         }
     }));
-    // ✅ BULK IMPORT
+    // Bulk import da Excel
     router.post("/bulk", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
-        var _a;
+        const parsed = bulkSchema.safeParse(req.body);
+        if (!parsed.success) {
+            return res.status(400).json({
+                error: "Formato dati non valido (max 500 pazienti per import)",
+            });
+        }
         try {
-            const { data } = req.body;
-            if (!data || !Array.isArray(data)) {
-                return res
-                    .status(400)
-                    .json({ error: "Invalid data format: expected array" });
-            }
             const created = [];
-            for (const p of data) {
+            for (const patient of parsed.data.data) {
                 try {
-                    if (!p.full_name || !p.appointment_time) {
-                        console.log(`Skipping invalid entry: ${JSON.stringify(p)}`);
-                        continue; // skip invalid entries
-                    }
-                    // skip duplicates - controlla per full_name e appointment_time
-                    const dup = yield patientsRef
-                        .where("full_name", "==", p.full_name)
-                        .where("appointment_time", "==", p.appointment_time)
+                    const duplicate = yield patientsRef
+                        .where("full_name", "==", patient.full_name)
+                        .where("appointment_time", "==", patient.appointment_time)
                         .get();
-                    if (!dup.empty) {
-                        console.log(`Skipping duplicate: ${p.full_name} at ${p.appointment_time}`);
+                    if (!duplicate.empty) {
                         continue;
                     }
-                    // Cerca il medico per ID o per nome (stesso logic di POST)
                     let doctorId;
-                    let doctorName = p.assigned_doctor || "N/A";
-                    if (p.assigned_doctor) {
-                        let doctorDoc = yield firebase_1.db
-                            .collection("doctors")
-                            .doc(p.assigned_doctor)
-                            .get();
-                        if (doctorDoc.exists) {
-                            // È un ID valido
-                            doctorId = p.assigned_doctor;
-                            doctorName = ((_a = doctorDoc.data()) === null || _a === void 0 ? void 0 : _a.name) || p.assigned_doctor;
-                        }
-                        else {
-                            // Non è un ID, proviamo per nome
-                            const doctorByName = yield firebase_1.db
-                                .collection("doctors")
-                                .where("name", "==", p.assigned_doctor)
-                                .limit(1)
-                                .get();
-                            if (!doctorByName.empty) {
-                                // Trovato per nome
-                                doctorId = doctorByName.docs[0].id;
-                                doctorName = doctorByName.docs[0].data().name;
-                            }
-                            else {
-                                // Non trovato - mantieni il nome come stringa (per pazienti prenotati)
-                                console.log(`Doctor not found in active list, using name: ${p.assigned_doctor}`);
-                                doctorName = p.assigned_doctor;
-                            }
-                        }
+                    let doctorName = patient.assigned_doctor || "N/A";
+                    if (patient.assigned_doctor) {
+                        const resolved = yield resolveDoctor(patient.assigned_doctor);
+                        doctorId = resolved.doctorId;
+                        doctorName = resolved.doctorName;
                     }
-                    const newData = Object.assign({ full_name: p.full_name, assigned_doctor_name: doctorName, appointment_time: p.appointment_time, assigned_number: yield getNextNumber(), status: p.status || "prenotato" }, (p.phone && { phone: p.phone }));
-                    // Se status è in_attesa, aggiungi anche l'ID
+                    const newData = Object.assign({ full_name: patient.full_name, assigned_doctor_name: doctorName, appointment_time: patient.appointment_time, assigned_number: yield getNextNumber(), status: patient.status || "prenotato" }, (patient.phone ? { phone: patient.phone } : {}));
                     if (newData.status === "in_attesa" && doctorId) {
                         newData.assigned_doctor_id = doctorId;
                     }
                     const docRef = yield patientsRef.add(newData);
-                    // Notifica il frontend del nuovo paziente
-                    io.emit("patientChanged", Object.assign(Object.assign({ id: docRef.id, full_name: newData.full_name, assigned_doctor_name: newData.assigned_doctor_name, assigned_number: newData.assigned_number, appointment_time: newData.appointment_time, status: newData.status }, (newData.assigned_doctor_id && {
-                        assigned_doctor_id: newData.assigned_doctor_id,
-                    })), (p.phone && { phone: p.phone })));
                     created.push(Object.assign({ id: docRef.id }, newData));
                 }
                 catch (innerErr) {
-                    console.error(`Error processing patient ${p.full_name}:`, innerErr);
-                    // Continua con il prossimo paziente invece di fallire tutto
+                    console.error("[PATIENTS] Errore singolo paziente nel bulk import");
                 }
             }
-            res.status(201).json({ created, processed: data.length });
+            res.status(201).json({ created, processed: parsed.data.data.length });
         }
         catch (err) {
-            console.error("Bulk import error:", err);
-            res
-                .status(500)
-                .json({ error: "Bulk insert failed", details: err.message });
+            console.error("[PATIENTS] Errore bulk import:", err === null || err === void 0 ? void 0 : err.message);
+            res.status(500).json({ error: "Import pazienti non riuscito" });
         }
     }));
     // Ottenere la lista dei pazienti
@@ -180,7 +173,6 @@ function setupPatientRoutes(io) {
         try {
             const snapshot = yield patientsRef.orderBy("assigned_number").get();
             const patients = snapshot.docs.map((doc) => (Object.assign({ id: doc.id }, doc.data())));
-            //io.emit("patientListGenerated");
             res.json(patients);
         }
         catch (err) {
@@ -190,7 +182,6 @@ function setupPatientRoutes(io) {
     router.put("/:id/call", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria", "medico"), (req, res) => __awaiter(this, void 0, void 0, function* () {
         const { id } = req.params;
         try {
-            // Recupera il paziente corrente
             const patientRef = patientsRef.doc(id);
             const patientSnap = yield patientRef.get();
             if (!patientSnap.exists) {
@@ -202,31 +193,23 @@ function setupPatientRoutes(io) {
                 res.status(400).json({ error: "Paziente senza medico assegnato" });
                 return;
             }
-            // Trova eventuali pazienti già in visita per questo stesso medico
             const prevSnap = yield patientsRef
                 .where("assigned_doctor_id", "==", assigned_doctor_id)
                 .where("status", "==", "in_visita")
                 .get();
-            // Imposta lo status a "completato" per i pazienti precedenti, notificali ai client
             const batch = firebase_1.db.batch();
             prevSnap.docs.forEach((doc) => {
                 if (doc.id !== id) {
                     batch.update(patientsRef.doc(doc.id), { status: "completato" });
-                    io.to("segreteria").emit("patientChanged", {
-                        id: doc.id,
-                        status: "completato",
-                    });
                 }
             });
             yield batch.commit();
-            // Aggiorna lo stato del paziente chiamato
             yield patientRef.update({ status: "in_visita" });
-            io.emit("patientChanged", { id, status: "in_visita" });
             res.json({ id, status: "in_visita" });
             return;
         }
         catch (err) {
-            console.error("Errore in PUT /patients/:id/call", err);
+            console.error("[PATIENTS] Errore in PUT /patients/:id/call");
             res.status(500).json({ error: "Errore del server" });
             return;
         }
@@ -235,11 +218,13 @@ function setupPatientRoutes(io) {
     router.put("/:id/arrive", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
         const { id } = req.params;
         try {
-            // Leggi il paziente per ottenere il nome del medico
             const patientDoc = yield patientsRef.doc(id).get();
+            if (!patientDoc.exists) {
+                res.status(404).json({ error: "Paziente non trovato" });
+                return;
+            }
             const patientData = patientDoc.data();
             const doctorName = patientData === null || patientData === void 0 ? void 0 : patientData.assigned_doctor_name;
-            // Cerca l'ID del medico dal nome
             let doctorId;
             if (doctorName) {
                 const doctorByName = yield firebase_1.db
@@ -251,7 +236,6 @@ function setupPatientRoutes(io) {
                     doctorId = doctorByName.docs[0].id;
                 }
                 else {
-                    // Medico non attivo - non permettere il passaggio a in_attesa
                     res.status(400).json({
                         error: "Il medico assegnato non è attualmente attivo",
                     });
@@ -259,24 +243,21 @@ function setupPatientRoutes(io) {
                 }
             }
             else {
-                // Nessun medico assegnato
                 res.status(400).json({
                     error: "Nessun medico assegnato al paziente",
                 });
                 return;
             }
-            // Aggiorna lo status e aggiungi l'ID del medico
             const updateData = { status: "in_attesa" };
             if (doctorId) {
                 updateData.assigned_doctor_id = doctorId;
             }
             yield patientsRef.doc(id).update(updateData);
-            io.emit("patientChanged", Object.assign({ id, status: "in_attesa" }, (doctorId && { assigned_doctor_id: doctorId })));
             res.status(200).json(Object.assign({ id, status: "in_attesa" }, (doctorId && { assigned_doctor_id: doctorId })));
             return;
         }
         catch (err) {
-            console.error("Errore segnalazione arrivo:", err);
+            console.error("[PATIENTS] Errore segnalazione arrivo");
             res.status(500).json({ error: "Impossibile aggiornare lo status" });
             return;
         }
@@ -285,7 +266,6 @@ function setupPatientRoutes(io) {
     router.get("/doctor/:doctorId", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria", "medico"), (req, res) => __awaiter(this, void 0, void 0, function* () {
         const { doctorId } = req.params;
         try {
-            // Ottiene paziente in visita
             const currentSnapshot = yield patientsRef
                 .where("assigned_doctor_id", "==", doctorId)
                 .where("status", "==", "in_visita")
@@ -293,7 +273,6 @@ function setupPatientRoutes(io) {
                 .get();
             const currentPatient = !currentSnapshot.empty
                 ? Object.assign({ id: currentSnapshot.docs[0].id }, currentSnapshot.docs[0].data()) : null;
-            // Ottiene il prossimo paziente in attesa ordinato per appointment_time
             const nextSnapshot = yield patientsRef
                 .where("assigned_doctor_id", "==", doctorId)
                 .where("status", "==", "in_attesa")
@@ -308,7 +287,7 @@ function setupPatientRoutes(io) {
             });
         }
         catch (err) {
-            console.error("Errore nel recupero pazienti:", err);
+            console.error("[PATIENTS] Errore nel recupero pazienti");
             res.status(500).json({ error: "Errore del server" });
         }
     }));
@@ -318,34 +297,40 @@ function setupPatientRoutes(io) {
             .status(410)
             .json({ error: "Route deprecata. Usare /doctor/:doctorId" });
     }));
-    // Modificare un paziente
+    // Modificare un paziente (solo campi whitelisted)
     router.put("/:id", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
+        const parsed = updatePatientSchema.safeParse(req.body);
+        if (!parsed.success) {
+            res.status(400).json({ error: "Dati paziente non validi" });
+            return;
+        }
+        if (Object.keys(parsed.data).length === 0) {
+            res.status(400).json({ error: "Nessun campo da aggiornare" });
+            return;
+        }
         try {
             const id = req.params.id;
-            const data = req.body;
-            console.log(id, data);
-            yield patientsRef.doc(id).update(data);
-            //io.emit("patientsChanged");
-            io.emit("patientChanged", Object.assign({ id }, data));
+            yield patientsRef.doc(id).update(parsed.data);
             res.json({ message: "Paziente aggiornato con successo" });
         }
         catch (err) {
+            console.error("[PATIENTS] Errore aggiornamento paziente");
             res.status(500).json({ error: "Errore nel server" });
         }
     }));
-    // Rimuovere un paziente dalla lista
-    // Archiviare un paziente: status -> "in_archivio", registra last_visit_date e assigned_doctor_name
+    // Archiviare un paziente
     router.put("/:id/archive", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
         var _a;
         try {
             const { id } = req.params;
-            const now = new Date().toISOString().split("T")[0]; // YYYY-MM-DD
-            // Ottieni il paziente
+            const now = new Date().toISOString().split("T")[0];
             const patientDoc = yield patientsRef.doc(id).get();
+            if (!patientDoc.exists) {
+                res.status(404).json({ error: "Paziente non trovato" });
+                return;
+            }
             const patientData = patientDoc.data();
-            // Recupera il nome del medico (priorità: assigned_doctor_name > ID lookup)
             let doctorName = (patientData === null || patientData === void 0 ? void 0 : patientData.assigned_doctor_name) || "N/A";
-            // Se non abbiamo il nome, prova a recuperarlo dall'ID
             if ((!doctorName || doctorName === "N/A") &&
                 (patientData === null || patientData === void 0 ? void 0 : patientData.assigned_doctor_id)) {
                 const doctorRef = yield firebase_1.db
@@ -356,14 +341,7 @@ function setupPatientRoutes(io) {
                     doctorName = ((_a = doctorRef.data()) === null || _a === void 0 ? void 0 : _a.name) || "N/A";
                 }
             }
-            // Aggiorna il paziente con status, data e nome medico
             yield patientsRef.doc(id).update({
-                status: "in_archivio",
-                last_visit_date: now,
-                assigned_doctor_name: doctorName,
-            });
-            io.emit("patientChanged", {
-                id,
                 status: "in_archivio",
                 last_visit_date: now,
                 assigned_doctor_name: doctorName,
@@ -371,40 +349,19 @@ function setupPatientRoutes(io) {
             res.json({ message: "Paziente archiviato con successo" });
         }
         catch (err) {
-            console.error("Errore archiviazione paziente:", err);
+            console.error("[PATIENTS] Errore archiviazione paziente");
             res.status(500).json({ error: "Errore nel server" });
         }
     }));
+    // Rimuovere un paziente dalla lista
     router.delete("/:id", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
         try {
             const { id } = req.params;
             yield patientsRef.doc(id).delete();
-            // ✨ avvisa i client di rimuovere localmente questo id
-            io.emit("patientRemoved", { id });
             res.json({ message: "Paziente rimosso" });
         }
         catch (err) {
             res.status(500).json({ error: "Errore nel server" });
-        }
-    }));
-    // Rimuove tutti i pazienti dalla lista -> rotta non utilizzata per adesso
-    router.delete("/", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
-        try {
-            // Preleva tutti i documenti
-            const snapshot = yield patientsRef.get();
-            // Batch delete (max 500 ops per batch)
-            const batch = firebase_1.db.batch();
-            snapshot.docs.forEach((doc) => batch.delete(doc.ref));
-            yield batch.commit();
-            // Notifica i client Reactivi
-            io.emit("patientsSnapshot", []);
-            return res.sendStatus(204);
-        }
-        catch (err) {
-            console.error("Errore eliminazione pazienti:", err);
-            return res
-                .status(500)
-                .json({ error: "Impossibile eliminare i pazienti" });
         }
     }));
     return router;

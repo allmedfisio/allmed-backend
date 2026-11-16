@@ -1,84 +1,201 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = __importDefault(require("express"));
 const cors_1 = __importDefault(require("cors"));
-const dotenv_1 = __importDefault(require("dotenv"));
+const helmet_1 = __importDefault(require("helmet"));
 const http_1 = require("http");
 const socket_io_1 = require("socket.io");
+const path_1 = __importDefault(require("path"));
+const config_1 = require("./config");
 const patients_1 = require("./routes/patients");
 const doctors_1 = require("./routes/doctors");
 const ping_1 = require("./routes/ping");
-const auth_1 = __importDefault(require("./routes/auth"));
-const firebase_1 = require("./firebase");
+const auth_1 = __importStar(require("./routes/auth"));
 const ticket_1 = require("./routes/ticket");
 const whatsapp_1 = require("./routes/whatsapp");
 const marketing_1 = require("./routes/marketing");
-const path_1 = __importDefault(require("path"));
-dotenv_1.default.config();
+const realtime_1 = require("./realtime");
+const rateLimit_1 = require("./middleware/rateLimit");
 const app = (0, express_1.default)();
-app.use((0, cors_1.default)({ origin: true, credentials: true }));
-app.use(express_1.default.json({ limit: "20mb" }));
-app.use(express_1.default.urlencoded({ extended: true, limit: "20mb" }));
-app.use("/uploads", express_1.default.static(path_1.default.join(__dirname, "uploads")));
+if (config_1.config.trustProxy) {
+    app.set("trust proxy", 1);
+}
+app.disable("x-powered-by");
+app.use((0, helmet_1.default)({
+    // L'API serve JSON e immagini, non pagine HTML: la CSP vive
+    // nell'hosting Firebase del frontend.
+    contentSecurityPolicy: false,
+    crossOriginEmbedderPolicy: false,
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+}));
+const corsOptions = {
+    origin: (origin, callback) => {
+        callback(null, (0, config_1.isOriginAllowed)(origin));
+    },
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+    credentials: false,
+    maxAge: 86400,
+};
+app.use((0, cors_1.default)(corsOptions));
+// File statici legacy (promo ticket salvate su disco prima di Firebase Storage)
+app.use("/uploads", express_1.default.static(path_1.default.join(__dirname, "uploads"), {
+    dotfiles: "deny",
+    index: false,
+    maxAge: "1h",
+}));
+app.use(rateLimit_1.apiLimiter);
+app.use(express_1.default.json({ limit: "1mb" }));
+app.use(express_1.default.urlencoded({ extended: false, limit: "100kb" }));
+app.use("/auth/login", rateLimit_1.loginLimiter);
+app.use("/whatsapp/send", rateLimit_1.whatsappSendLimiter);
+app.use("/patients", (0, patients_1.setupPatientRoutes)());
+app.use("/doctors", (0, doctors_1.setupDoctorRoutes)());
+app.use("/auth", auth_1.default);
+app.use("/ticket", (0, ticket_1.setupTicketRoutes)());
+app.use("/whatsapp", (0, whatsapp_1.setupWhatsappRoutes)());
+app.use("/", (0, marketing_1.setupMarketingRoutes)()); // /r/:trackingId (pubblico) e /marketing/stats (protetto)
+app.use("/ping", (0, ping_1.setupPingRoutes)());
+// 404 JSON: nessuna pagina di errore Express con stack trace.
+app.use((_req, res) => {
+    res.status(404).json({ error: "Risorsa non trovata" });
+});
+// Error handler centralizzato: log lato server, risposta generica al client.
+app.use((err, _req, res, _next) => {
+    console.error("[HTTP] Errore non gestito:", (err === null || err === void 0 ? void 0 : err.message) || err);
+    if (res.headersSent) {
+        return;
+    }
+    const status = typeof (err === null || err === void 0 ? void 0 : err.status) === "number" && err.status >= 400 && err.status < 600
+        ? err.status
+        : 500;
+    res.status(status).json({
+        error: status === 500
+            ? "Errore interno del server"
+            : "Richiesta non valida",
+    });
+});
 // Creiamo il server HTTP e WebSocket
 const httpServer = (0, http_1.createServer)(app);
 const io = new socket_io_1.Server(httpServer, {
-    cors: { origin: "*" },
+    cors: {
+        origin: (origin, callback) => {
+            callback(null, (0, config_1.isOriginAllowed)(origin));
+        },
+        methods: ["GET", "POST"],
+        credentials: false,
+    },
+    // I messaggi client sono piccoli: 100 KB sono più che sufficienti.
+    maxHttpBufferSize: 100000,
 });
-let latestPatients = [];
-// Definisci la query che i client dei front-end dovranno "ascoltare"
-const waitingQuery = firebase_1.db
-    .collection("patients")
-    .where("status", "in", [
-    "prenotato",
-    "in_attesa",
-    "in_visita",
-    "completato",
-    "in_archivio",
-])
-    .orderBy("assigned_number");
-// Attacca il listener
-waitingQuery.onSnapshot((snapshot) => {
-    const list = snapshot.docs.map((d) => (Object.assign({ id: d.id }, d.data())));
-    latestPatients = list;
-    io.to("segreteria").emit("patientsSnapshot", list);
-}, (err) => {
-    console.error("[onSnapshot] Errore listener patients:", err.message);
-    console.error("  code:", err.code);
+// Handshake autenticato: nessuna connessione senza JWT valido.
+io.use((socket, next) => {
+    var _a;
+    const authToken = (_a = socket.handshake.auth) === null || _a === void 0 ? void 0 : _a.token;
+    const header = socket.handshake.headers.authorization;
+    const bearerToken = typeof header === "string" && header.startsWith("Bearer ")
+        ? header.slice("Bearer ".length).trim()
+        : undefined;
+    const token = typeof authToken === "string" && authToken.length > 0
+        ? authToken
+        : bearerToken;
+    const user = token ? (0, auth_1.verifyToken)(token) : null;
+    if (!user || user.exp * 1000 <= Date.now()) {
+        next(new Error("unauthorized"));
+        return;
+    }
+    socket.data.user = user;
+    socket.data.role = user.role;
+    next();
 });
-app.use("/patients", (0, patients_1.setupPatientRoutes)(io));
-app.use("/doctors", (0, doctors_1.setupDoctorRoutes)(io));
-app.use("/auth", auth_1.default);
-app.use("/ticket", (0, ticket_1.setupTicketRoutes)(io));
-app.use("/whatsapp", (0, whatsapp_1.setupWhatsappRoutes)());
-app.use("/", (0, marketing_1.setupMarketingRoutes)()); // /r/:trackingId (pubblico) e /marketing/stats (protetto)
-app.use("/ping", (0, ping_1.setupPingRoutes)(io));
-// Evento WebSocket quando un client si connette
+if (!config_1.config.realtimeDisabled) {
+    (0, realtime_1.initRealtime)(io);
+}
 io.on("connection", (socket) => {
-    console.log("[WS] Client connesso:", socket.id);
-    // il client segreteria chiederà di unirsi a questa stanza
+    const user = socket.data.user;
+    if (!user) {
+        socket.disconnect(true);
+        return;
+    }
+    console.log(`[WS] Client connesso (${user.role})`);
+    // La connessione non può sopravvivere al token: alla scadenza il socket
+    // viene chiuso e il client deve rifare il login.
+    const expiresInMs = user.exp * 1000 - Date.now();
+    const expiryTimer = setTimeout(() => socket.disconnect(true), Math.max(expiresInMs, 1000));
+    // Lista medici necessaria a segreteria, sala d'attesa e medico.
+    // `last_patient` (nome paziente) solo ad admin e segreteria.
+    socket.emit("doctorsSnapshot", (0, realtime_1.getDoctorsSnapshot)((0, realtime_1.canSeeLastPatient)(user.role)));
     socket.on("joinSegreteria", () => {
+        if (user.role !== "admin" && user.role !== "segreteria") {
+            return;
+        }
         socket.join("segreteria");
-        //invia subito l'ultimo snapshot anche a chi arriva adesso
-        socket.emit("patientsSnapshot", latestPatients);
+        socket.emit("patientsSnapshot", (0, realtime_1.getPatientsSnapshot)());
     });
-    // il client sala d'attesa chiederà di unirsi a questa stanza
     socket.on("joinSala", () => {
+        if (user.role !== "admin" &&
+            user.role !== "segreteria" &&
+            user.role !== "sala-attesa" &&
+            user.role !== "medico") {
+            return;
+        }
         socket.join("sala-attesa");
+        socket.emit("salaSnapshot", (0, realtime_1.getSalaSnapshot)());
     });
-    // il client medico chiederà di unirsi alla stanza del suo studio
     socket.on("joinStudio", (studyId) => {
-        socket.join(`studio-${studyId}`);
+        if (user.role !== "admin" &&
+            user.role !== "segreteria" &&
+            user.role !== "medico") {
+            return;
+        }
+        const study = String(studyId !== null && studyId !== void 0 ? studyId : "").trim();
+        if (!/^[A-Za-z0-9_-]{1,20}$/.test(study)) {
+            return;
+        }
+        socket.join(`studio-${study}`);
+        socket.emit("studioSnapshot", (0, realtime_1.getStudioSnapshot)(study));
     });
     socket.on("disconnect", () => {
-        console.log("❌ Client disconnesso:", socket.id);
+        clearTimeout(expiryTimer);
+        console.log(`[WS] Client disconnesso (${user.role})`);
     });
 });
-// Avvio del server
-const PORT = process.env.PORT || 5000;
-httpServer.listen(PORT, () => {
-    console.log(`🚀 Server WebSocket attivo sulla porta ${PORT}`);
+httpServer.listen(config_1.config.port, () => {
+    console.log(`🚀 Server WebSocket attivo sulla porta ${config_1.config.port}`);
 });

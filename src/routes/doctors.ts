@@ -1,48 +1,81 @@
 import express from "express";
-import { Server } from "socket.io";
+import { z } from "zod";
 import { authenticateToken, authorizeRoles } from "./auth";
 import { db } from "../firebase";
 
 const router = express.Router();
 
-export function setupDoctorRoutes(io: Server) {
-  //Aggiungere un nuovo medico
+const createDoctorSchema = z
+  .object({
+    name: z.string().trim().min(1).max(200),
+    study: z.union([
+      z.string().trim().min(1).max(50),
+      z.number().finite(),
+    ]),
+  })
+  .strict();
+
+const lastPatientSchema = z
+  .object({
+    last_patient: z.string().trim().min(1).max(200),
+  })
+  .strict();
+
+const doctorNameSchema = z
+  .object({
+    name: z.string().trim().min(1).max(200),
+  })
+  .strict();
+
+export function setupDoctorRoutes() {
+  // Aggiungere un nuovo medico
   router.post(
     "/",
     authenticateToken,
     authorizeRoles("admin", "segreteria"),
     async (req: any, res: any) => {
+      const parsed = createDoctorSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res
+          .status(400)
+          .json({ error: "Nome e studio sono obbligatori" });
+      }
+
       try {
-        const { name, study } = req.body;
-        if (!name || !study) {
-          return res
-            .status(400)
-            .json({ error: "Nome e studio sono obbligatori" });
-        }
+        const { name, study } = parsed.data;
         const newDoctorRef = await db
           .collection("doctors")
           .add({ name, study });
         const newDoctor = await newDoctorRef.get();
-        io.emit("doctorsUpdated");
         res.json({ id: newDoctorRef.id, ...newDoctor.data() });
       } catch (err) {
+        console.error("[DOCTORS] Errore creazione medico");
         res.status(500).json({ error: "Errore nel server" });
       }
     },
   );
 
-  // Ottenere i medici attivi e il loro ultimo paziente chiamato
+  // Ottenere i medici attivi e (solo per admin/segreteria) l'ultimo paziente chiamato
   router.get(
     "/active-doctors",
     authenticateToken,
     authorizeRoles("admin", "segreteria", "medico", "sala-attesa"),
-    async (req, res) => {
+    async (req: any, res) => {
       try {
         const doctorsSnap = await db.collection("doctors").get();
-        const doctors = doctorsSnap.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        }));
+        const includeLastPatient =
+          req.user?.role === "admin" || req.user?.role === "segreteria";
+        const doctors = doctorsSnap.docs.map((doc) => {
+          const data = doc.data();
+          const base = {
+            id: doc.id,
+            name: data.name,
+            study: data.study,
+          };
+          return includeLastPatient
+            ? { ...base, last_patient: data.last_patient ?? null }
+            : base;
+        });
         res.json(doctors);
       } catch (err) {
         res.status(500).json({ error: "Errore nel server" });
@@ -50,22 +83,33 @@ export function setupDoctorRoutes(io: Server) {
     },
   );
 
-  //Aggiornare ultimo paziente chiamato del medico
+  // Aggiornare ultimo paziente chiamato del medico
   router.put(
     "/:id/call",
     authenticateToken,
     authorizeRoles("admin", "segreteria", "medico"),
     async (req, res) => {
+      const parsed = lastPatientSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: "Dati non validi" });
+        return;
+      }
+
       try {
-        const id: any = req.params.id;
-        const patientName = req.body;
-        console.log("id: ", id, "nome: ", patientName);
-        await db.collection("doctors").doc(id).update(patientName);
-        io.emit("doctorsUpdated");
+        const id = req.params.id;
+        const doctorRef = db.collection("doctors").doc(id);
+        const doctorSnap = await doctorRef.get();
+        if (!doctorSnap.exists) {
+          res.status(404).json({ error: "Medico non trovato" });
+          return;
+        }
+
+        await doctorRef.update({ last_patient: parsed.data.last_patient });
         res.json({
           message: "Paziente aggiunto come ultimo paziente al medico",
         });
       } catch (err) {
+        console.error("[DOCTORS] Errore aggiornamento ultimo paziente");
         res.status(500).json({ error: "Errore nel server" });
       }
     },
@@ -79,31 +123,25 @@ export function setupDoctorRoutes(io: Server) {
     async (req: any, res: any) => {
       const { id } = req.params;
       try {
-        // Cancella il medico
         await db.collection("doctors").doc(id).delete();
 
-        // Trova e imposta a "completato" i pazienti in_visita assegnati a questo medico
         const patientsRef = db.collection("patients");
         const inVisitaSnap = await patientsRef
           .where("assigned_doctor_id", "==", id)
           .where("status", "==", "in_visita")
           .get();
+
         if (!inVisitaSnap.empty) {
           const batch = db.batch();
           inVisitaSnap.docs.forEach((pDoc) => {
             batch.update(pDoc.ref, { status: "completato" });
-
-            // Notifica il client del cambio di status
-            io.emit("patientChanged", { id: pDoc.id, status: "completato" });
           });
           await batch.commit();
         }
 
-        // Aggiorna i client sui medici
-        io.emit("doctorsUpdated");
         res.json({ message: "Medico rimosso" });
       } catch (err) {
-        console.error("Errore removendo medico e paziente:", err);
+        console.error("[DOCTORS] Errore rimozione medico");
         res.status(500).json({ error: "Errore nel server" });
       }
     },
@@ -118,37 +156,30 @@ export function setupDoctorRoutes(io: Server) {
     authorizeRoles("admin", "segreteria"),
     async (req, res) => {
       try {
-        // Ottieni la lista master (doctor-list)
         const doctorListSnap = await db.collection("doctor-list").get();
         const doctorNames = doctorListSnap.docs.map((doc) => doc.data().name);
 
-        // Ottieni i medici dalla collection doctors
         const doctorsSnap = await db.collection("doctors").get();
         const doctorsData = doctorsSnap.docs.reduce((acc: any, doc: any) => {
           acc[doc.data().name] = { id: doc.id, ...doc.data() };
           return acc;
         }, {});
 
-        // Combina: per ogni nome in doctor-list, usa i dati da doctors se disponibili
         const allDoctors = doctorNames.map((name: string) => {
           if (doctorsData[name]) {
             return doctorsData[name];
-          } else {
-            // Se il nome è in doctor-list ma non in doctors, crea un record minimo
-            return { id: `temp-${name}`, name, study: "N/A" };
           }
+          return { id: `temp-${name}`, name, study: "N/A" };
         });
 
-        // Funzione per estrarre il cognome (primo token dopo aver rimosso i prefissi come "Dott.", "Dott.ssa", "D.O.")
         const extractLastName = (fullName: string): string => {
           const cleanName = fullName
             .replace(/^(Dott\.|Dott\.ssa|D\.O\.)\s*/i, "")
             .trim();
           const parts = cleanName.split(/\s+/);
-          return parts[0].toLowerCase(); // Primo token = cognome
+          return parts[0].toLowerCase();
         };
 
-        // Ordina per cognome
         allDoctors.sort((a, b) => {
           const lastNameA = extractLastName(a.name);
           const lastNameB = extractLastName(b.name);
@@ -157,7 +188,7 @@ export function setupDoctorRoutes(io: Server) {
 
         res.json(allDoctors);
       } catch (err) {
-        console.error("Errore recuperando all-doctors:", err);
+        console.error("[DOCTORS] Errore recuperando all-doctors");
         res.status(500).json({ error: "Errore nel server" });
       }
     },
@@ -172,11 +203,10 @@ export function setupDoctorRoutes(io: Server) {
       try {
         const doctorListSnap = await db.collection("doctor-list").get();
         const doctorNames = doctorListSnap.docs.map((doc) => doc.data().name);
-        // Ordina alfabeticamente
         doctorNames.sort();
         res.json(doctorNames);
       } catch (err) {
-        console.error("Errore recuperando doctor-list:", err);
+        console.error("[DOCTORS] Errore recuperando doctor-list");
         res.status(500).json({ error: "Errore nel server" });
       }
     },
@@ -188,13 +218,13 @@ export function setupDoctorRoutes(io: Server) {
     authenticateToken,
     authorizeRoles("admin", "segreteria"),
     async (req: any, res: any) => {
-      try {
-        const { name } = req.body;
-        if (!name) {
-          return res.status(400).json({ error: "Nome è obbligatorio" });
-        }
+      const parsed = doctorNameSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: "Nome è obbligatorio" });
+      }
 
-        // Verifica se il nome esiste già
+      try {
+        const { name } = parsed.data;
         const existingSnap = await db
           .collection("doctor-list")
           .where("name", "==", name)
@@ -206,11 +236,10 @@ export function setupDoctorRoutes(io: Server) {
             .json({ error: "Nome già presente nella lista" });
         }
 
-        // Aggiungi il nuovo nome
         await db.collection("doctor-list").add({ name });
         res.json({ message: "Nome aggiunto alla lista", name });
       } catch (err) {
-        console.error("Errore aggiungendo nome a doctor-list:", err);
+        console.error("[DOCTORS] Errore aggiungendo nome a doctor-list");
         res.status(500).json({ error: "Errore nel server" });
       }
     },

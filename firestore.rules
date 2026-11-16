@@ -1,0 +1,11 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Il frontend non usa l'SDK Firebase: tutto passa dal backend Express
+    // con Firebase Admin SDK, che ignora queste regole.
+    // Nessun accesso diretto client, in lettura o scrittura.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

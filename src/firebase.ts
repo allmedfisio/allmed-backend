@@ -42,10 +42,9 @@ function loadServiceAccount(): any {
 /** Inizializza Firebase Admin con le credenziali date */
 function initFirebaseApp(serviceAccount: any): void {
   console.log("🚀 Inizializzo Firebase Admin SDK...");
+  // Non logghiamo client_email, private_key_id o la chiave privata:
+  // finirebbero nei log della piattaforma.
   console.log("   project_id:", serviceAccount.project_id);
-  console.log("   client_email:", serviceAccount.client_email);
-  console.log("   private_key_id:", serviceAccount.private_key_id);
-  console.log("   private_key presente:", !!serviceAccount.private_key);
 
   admin.initializeApp({
     credential: admin.credential.cert(serviceAccount),

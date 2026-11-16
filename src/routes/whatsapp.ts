@@ -1,7 +1,18 @@
 import { Router } from "express";
 import crypto from "crypto";
+import { z } from "zod";
 import { authenticateToken, authorizeRoles } from "./auth";
 import { db } from "../firebase";
+import { isSafeLandingUrl } from "../lib/urls";
+
+const sendSchema = z
+  .object({
+    phoneNumber: z.string().trim().min(5).max(30),
+    patientName: z.string().trim().min(1).max(200),
+    landingLink: z.string().trim().max(2048).optional(),
+    patientId: z.string().trim().max(200).optional(),
+  })
+  .strict();
 
 export function setupWhatsappRoutes(): Router {
   const router = Router();
@@ -10,19 +21,20 @@ export function setupWhatsappRoutes(): Router {
   const OPENWA_URL = process.env.OPENWA_API_URL || "http://localhost:2785/api";
   const OPENWA_KEY = process.env.OPENWA_API_KEY || "";
   const SESSION_ID = process.env.OPENWA_SESSION_ID || "";
-  const BACKEND_URL = process.env.BACKEND_PUBLIC_URL || "http://localhost:5000";
+  const BACKEND_URL = (
+    process.env.BACKEND_PUBLIC_URL || "http://localhost:5000"
+  ).replace(/\/+$/, "");
 
   /* ── POST /send — invia messaggio WhatsApp ── */
   router.post("/send", async (req: any, res: any) => {
-    try {
-      const { phoneNumber, patientName, landingLink, patientId } = req.body;
+    const parsed = sendSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Dati messaggio non validi" });
+      return;
+    }
 
-      if (!phoneNumber || !patientName) {
-        res
-          .status(400)
-          .json({ error: "phoneNumber e patientName obbligatori" });
-        return;
-      }
+    try {
+      const { phoneNumber, patientName, landingLink, patientId } = parsed.data;
 
       /* ── Sanitizzazione numero ── */
       let cleanNumber = phoneNumber
@@ -31,12 +43,9 @@ export function setupWhatsappRoutes(): Router {
       if (cleanNumber.startsWith("00")) cleanNumber = cleanNumber.slice(2);
       if (!cleanNumber.startsWith("39")) cleanNumber = "39" + cleanNumber;
 
-      // Valida che il numero contenga solo cifre e sia di lunghezza corretta
       const digits = cleanNumber.replace(/\D/g, "");
       if (digits.length < 10 || digits.length > 15 || digits !== cleanNumber) {
-        res
-          .status(400)
-          .json({ error: `Numero di telefono non valido: "${phoneNumber}"` });
+        res.status(400).json({ error: "Numero di telefono non valido" });
         return;
       }
 
@@ -49,23 +58,27 @@ export function setupWhatsappRoutes(): Router {
 
       /* ── Link tracciamento ── */
       const finalLandingLink =
-        landingLink ||
-        "https://www.allmedfisio.it/recensione/?n=" +
-          encodeURIComponent(cleanName);
+        landingLink && landingLink.length > 0
+          ? landingLink
+          : "https://www.allmedfisio.it/recensione/?n=" +
+            encodeURIComponent(cleanName);
 
-      // Genera slug dal nome paziente (per URL più invitante)
+      // Solo la landing ufficiale: niente open redirect verso domini esterni.
+      if (!isSafeLandingUrl(finalLandingLink)) {
+        res.status(400).json({ error: "Link di destinazione non consentito" });
+        return;
+      }
+
       const patientSlug = cleanName
         .toLowerCase()
         .replace(/\s+/g, "-")
         .replace(/[^a-z0-9\-]/g, "")
         .replace(/-+/g, "-")
-        .replace(/^-|-$/g, "");
+        .replace(/^-|-$/g, "")
+        .slice(0, 60);
 
-      // Hash corto per il lookup (più invitante di un UUID intero)
-      const shortHash = crypto.randomBytes(4).toString("hex");
-
-      // Il link nel messaggio WhatsApp ora ha la forma: /r/paolo-zuccaro/a1b2c3d4
-      // Il paziente vede il proprio nome → più rassicurante e cliccabile
+      // 64 bit casuali: lookup praticamente senza collisioni.
+      const shortHash = crypto.randomBytes(8).toString("hex");
       const trackingLink = `${BACKEND_URL}/r/${patientSlug}/${shortHash}`;
 
       const message = [
@@ -86,10 +99,7 @@ export function setupWhatsappRoutes(): Router {
         console.warn(
           "⚠️ OpenWA non configurato (manca OPENWA_API_KEY o OPENWA_SESSION_ID). Messaggio NON inviato.",
         );
-        res.status(503).json({
-          error: "Servizio WhatsApp non configurato",
-          preview: { chatId, message },
-        });
+        res.status(503).json({ error: "Servizio WhatsApp non configurato" });
         return;
       }
 
@@ -106,14 +116,13 @@ export function setupWhatsappRoutes(): Router {
       );
 
       if (!response.ok) {
-        const errBody = await response.text();
-        console.error(`OpenWA error ${response.status}: ${errBody}`);
+        console.error(`[WA] OpenWA ha risposto ${response.status}`);
         res.status(502).json({ error: `Errore OpenWA: ${response.status}` });
         return;
       }
 
       const result = await response.json();
-      console.log(`✅ WhatsApp inviato a ${cleanName} (${chatId})`);
+      console.log(`[WA] Messaggio inviato correttamente`);
 
       /* ── Salva tracciamento su Firestore ── */
       try {
@@ -127,13 +136,13 @@ export function setupWhatsappRoutes(): Router {
           sent_at: new Date().toISOString(),
           message_id: result.id || null,
           clicked_at: null,
-          click_ip: null,
-          click_user_agent: null,
           landing_link: finalLandingLink,
         });
       } catch (firestoreErr: any) {
-        console.error("⚠️ Errore salvataggio tracciamento Firestore:", firestoreErr.message);
-        // Non blocchiamo la risposta — il messaggio è stato inviato
+        console.error(
+          "⚠️ Errore salvataggio tracciamento Firestore:",
+          firestoreErr?.code || firestoreErr?.message,
+        );
       }
 
       res.json({
@@ -145,8 +154,8 @@ export function setupWhatsappRoutes(): Router {
         patientSlug,
       });
     } catch (error: any) {
-      console.error("❌ WhatsApp send error:", error.message);
-      res.status(500).json({ error: error.message });
+      console.error("[WA] Errore invio:", error?.message);
+      res.status(500).json({ error: "Errore interno del server" });
     }
   });
 
@@ -164,7 +173,7 @@ export function setupWhatsappRoutes(): Router {
       const data = await response.json();
       res.json({ connected: true, session: data });
     } catch (error: any) {
-      res.json({ connected: false, error: error.message });
+      res.json({ connected: false, error: "Connessione OpenWA non disponibile" });
     }
   });
 
