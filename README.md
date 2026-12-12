@@ -469,24 +469,33 @@ WITH INIT, COMPRESSION, CHECKSUM;
 
 ### Procedura di rilascio
 
+Il deploy è automatico. Sul PC della clinica gira il servizio NSSM
+**`AllMedDeploy`**, che ogni 2 minuti controlla `origin/main`, aggiorna
+`C:\AllMed\backend` e riavvia backend e sync (con rollback se il health check
+fallisce). Se il commit non cambia i file distribuiti (solo documentazione o
+script) non riavvia nulla, aggiorna solo il segnalibro del commit. Vedi
+`deploy/clinic-windows/README.md`.
+
 ```bash
 npm ci
-npm run build
+npm run build          # obbligatorio: il dist/ compilato è versionato
 git add -A
 git commit -m "feat: ..."
-git push
+git push               # entro ~2 minuti la clinica è aggiornata
 ```
-
-Sul server: aggiornare i file, eseguire `npm ci` e `npm run build` (TypeScript è una
-dipendenza di sviluppo), quindi riavviare il servizio (`pm2 restart allmed-backend` o NSSM).
-In alternativa si compila sulla macchina di sviluppo e si copiano `dist/` e le dipendenze
-di produzione.
 
 Verifica:
 
 ```bash
 curl https://allmed.example.local/ping         # pong
 curl https://allmed.example.local/ping/health  # status ok
+```
+
+Controllo manuale o rilascio immediato senza aspettare il loop:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\AllMed\deploy\deploy-backend.ps1 -Once
+Get-Content C:\AllMed\logs\deploy.log -Tail 20
 ```
 
 ## Diagnostica
