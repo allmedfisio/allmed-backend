@@ -1,12 +1,19 @@
 {
   "name": "allmed-manager-backend",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "main": "index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "build": "tsc",
     "start": "node dist/index.js",
-    "dev": "ts-node-dev --respawn --transpile-only src/index.ts"
+    "dev": "ts-node-dev --respawn --transpile-only src/index.ts",
+    "db:seed-admin": "node scripts/seed-admin.js",
+    "db:setup": "node scripts/setup-allmed.js",
+    "medistudio:preview": "node scripts/medistudio-preview.js",
+    "medistudio:sync": "node dist/medistudio-sync.js",
+    "medistudio:sync:apply": "node dist/medistudio-sync.js --apply",
+    "migrate:firestore": "node scripts/migrate-firestore.js",
+    "migrate:firestore:apply": "node scripts/migrate-firestore.js --apply"
   },
   "keywords": [],
   "author": "",
@@ -19,9 +26,9 @@
     "dotenv": "^16.4.7",
     "express": "^5.1.0",
     "express-rate-limit": "^8.7.4",
-    "firebase-admin": "^13.4.0",
     "helmet": "^8.3.0",
     "jsonwebtoken": "^9.0.2",
+    "mssql": "^11.0.2",
     "multer": "^2.0.1",
     "sanitize-html": "^2.18.2",
     "socket.io": "^4.8.1",
@@ -32,9 +39,11 @@
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.1",
     "@types/jsonwebtoken": "^9.0.9",
+    "@types/mssql": "^9.1.11",
     "@types/multer": "^1.4.13",
     "@types/sanitize-html": "^2.16.2",
     "@types/socket.io": "^3.0.2",
+    "firebase-admin": "^14.5.1",
     "prettier": "^3.5.3",
     "typescript": "^5.8.2"
   }

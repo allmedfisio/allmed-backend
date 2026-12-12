@@ -12,8 +12,9 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.setupMarketingRoutes = setupMarketingRoutes;
 const express_1 = require("express");
 const auth_1 = require("./auth");
-const firebase_1 = require("../firebase");
+const db_1 = require("../db");
 const urls_1 = require("../lib/urls");
+const rows_1 = require("../lib/rows");
 const FALLBACK_URL = "https://www.allmedfisio.it/";
 function setupMarketingRoutes() {
     const router = (0, express_1.Router)();
@@ -26,23 +27,19 @@ function setupMarketingRoutes() {
                 res.redirect(302, FALLBACK_URL);
                 return;
             }
-            const snapshot = yield firebase_1.db
-                .collection("whatsapp_messages")
-                .where("short_hash", "==", shortHash)
-                .limit(1)
-                .get();
-            if (!snapshot.empty) {
-                const doc = snapshot.docs[0];
-                const data = doc.data();
+            const message = yield (0, db_1.queryOne)(`SELECT TOP (1) id, landing_link, clicked_at
+           FROM dbo.whatsapp_messages
+          WHERE short_hash = @short_hash`, { short_hash: shortHash });
+            if (message) {
                 // Data minimization: registriamo il click, non IP e user-agent.
-                if (!data["clicked_at"]) {
-                    yield doc.ref.update({
-                        clicked_at: new Date().toISOString(),
-                    });
+                if (!message.clicked_at) {
+                    yield (0, db_1.query)(`UPDATE dbo.whatsapp_messages
+                SET clicked_at = SYSUTCDATETIME()
+              WHERE id = @id AND clicked_at IS NULL`, { id: message.id });
                     console.log("[MARKETING] Click registrato");
                 }
-                const target = (0, urls_1.isSafeLandingUrl)(data["landing_link"])
-                    ? data["landing_link"]
+                const target = (0, urls_1.isSafeLandingUrl)(message.landing_link)
+                    ? message.landing_link
                     : FALLBACK_URL;
                 res.redirect(302, target);
                 return;
@@ -50,7 +47,7 @@ function setupMarketingRoutes() {
             res.redirect(302, FALLBACK_URL);
         }
         catch (error) {
-            console.error("[MARKETING] Errore redirect tracking");
+            console.error("[MARKETING] Errore redirect tracking:", error === null || error === void 0 ? void 0 : error.message);
             res.redirect(302, FALLBACK_URL);
         }
     }));
@@ -62,12 +59,10 @@ function setupMarketingRoutes() {
             const days = Number.isFinite(requestedDays) && requestedDays > 0
                 ? Math.min(requestedDays, 365)
                 : 30;
-            const allSnapshot = yield firebase_1.db
-                .collection("whatsapp_messages")
-                .orderBy("sent_at", "desc")
-                .limit(5000)
-                .get();
-            const allMessages = allSnapshot.docs.map((doc) => (Object.assign({ id: doc.id }, doc.data())));
+            const rows = yield (0, db_1.query)(`SELECT TOP (5000) id, patient_name, phone, sent_at, clicked_at
+             FROM dbo.whatsapp_messages
+            ORDER BY sent_at DESC`);
+            const allMessages = rows.map(rows_1.mapWhatsappMessage);
             const total_sent = allMessages.length;
             const total_clicked = allMessages.filter((m) => m.clicked_at).length;
             const click_rate = total_sent > 0 ? (total_clicked / total_sent) * 100 : 0;

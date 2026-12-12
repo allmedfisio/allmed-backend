@@ -19,7 +19,8 @@ const express_1 = __importDefault(require("express"));
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const zod_1 = require("zod");
-const firebase_1 = require("../firebase");
+const db_1 = require("../db");
+const dates_1 = require("../lib/dates");
 const config_1 = require("../config");
 const router = express_1.default.Router();
 // Hash di comodo usato quando l'utente non esiste: mantiene il tempo di
@@ -31,45 +32,6 @@ const loginSchema = zod_1.z
     password: zod_1.z.string().min(1).max(200),
 })
     .strict();
-// Helper: esegue una promise con timeout (protegge da query Firestore bloccate)
-function withTimeout(promise, ms, label) {
-    return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-            console.error(`[TIMEOUT] ${label} dopo ${ms}ms`);
-            reject(new Error(`Timeout dopo ${ms}ms su ${label}`));
-        }, ms);
-        promise
-            .then((val) => {
-            clearTimeout(timer);
-            resolve(val);
-        })
-            .catch((err) => {
-            clearTimeout(timer);
-            reject(err);
-        });
-    });
-}
-// Funzione helper: esegue la query Firestore per il login con retry automatico
-// in caso di PERMISSION_DENIED (token OAuth2 scaduto)
-function queryAdminsByUsername(username) {
-    return __awaiter(this, void 0, void 0, function* () {
-        try {
-            return yield withTimeout(firebase_1.db.collection("admins").where("username", "==", username).get(), 15000, "Firestore query admins");
-        }
-        catch (err) {
-            if ((0, firebase_1.isPermissionDenied)(err)) {
-                console.warn("⚠️ Firestore auth scaduta, tentativo recovery...");
-                const recovered = yield (0, firebase_1.recoverFirestoreAuth)();
-                if (recovered) {
-                    console.log("🔄 Recovery riuscito, riprovo la query...");
-                    return yield withTimeout(firebase_1.db.collection("admins").where("username", "==", username).get(), 15000, "Firestore query admins (retry dopo recovery)");
-                }
-                console.error("❌ Recovery fallito");
-            }
-            throw err;
-        }
-    });
-}
 /** Verifica un JWT e restituisce il payload applicativo, oppure null. */
 function verifyToken(token) {
     try {
@@ -93,29 +55,27 @@ function verifyToken(token) {
 }
 // Endpoint di login
 router.post("/login", (req, res) => __awaiter(void 0, void 0, void 0, function* () {
-    var _a;
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
         return res.status(401).json({ error: "Credenziali non valide" });
     }
     const { username, password } = parsed.data;
     try {
-        const snapshot = yield queryAdminsByUsername(username);
-        const userDoc = snapshot.empty ? null : snapshot.docs[0];
-        const user = (_a = userDoc === null || userDoc === void 0 ? void 0 : userDoc.data()) !== null && _a !== void 0 ? _a : null;
-        const passwordHash = typeof (user === null || user === void 0 ? void 0 : user.password) === "string"
-            ? user.password
+        const user = yield (0, db_1.queryOne)(`SELECT id, username, password_hash, role, avatar_url
+         FROM dbo.admins
+        WHERE username = @username`, { username });
+        const passwordHash = typeof (user === null || user === void 0 ? void 0 : user.password_hash) === "string"
+            ? user.password_hash
             : DUMMY_PASSWORD_HASH;
         const validPassword = yield bcryptjs_1.default.compare(password, passwordHash);
-        if (!userDoc ||
-            !user ||
+        if (!user ||
             !validPassword ||
             typeof user.role !== "string" ||
             typeof user.username !== "string") {
             return res.status(401).json({ error: "Credenziali non valide" });
         }
         const token = jsonwebtoken_1.default.sign({
-            id: userDoc.id,
+            id: user.id,
             username: user.username,
             role: user.role,
         }, config_1.config.jwtSecret, { expiresIn: config_1.config.jwtExpiresIn });
@@ -123,7 +83,7 @@ router.post("/login", (req, res) => __awaiter(void 0, void 0, void 0, function* 
     }
     catch (err) {
         // Nessun dettaglio interno nella risposta al client.
-        console.error("[AUTH] Errore login:", (err === null || err === void 0 ? void 0 : err.code) || (err === null || err === void 0 ? void 0 : err.message) || err);
+        console.error("[AUTH] Errore login:", (err === null || err === void 0 ? void 0 : err.message) || err);
         return res.status(500).json({ error: "Errore nel server" });
     }
 }));
@@ -157,16 +117,21 @@ function authorizeRoles(...allowed) {
 router.get("/me", exports.authenticateToken, (req, res) => __awaiter(void 0, void 0, void 0, function* () {
     try {
         const adminId = req.user.id;
-        const userDoc = yield firebase_1.db.collection("admins").doc(adminId).get();
-        if (!userDoc.exists) {
+        if (!(0, dates_1.isUuid)(adminId)) {
             res.status(404).json({ error: "Utente non trovato" });
             return;
         }
-        const { username, avatarUrl } = userDoc.data();
-        res.json({ name: username, avatarUrl });
+        const user = yield (0, db_1.queryOne)(`SELECT username, avatar_url
+           FROM dbo.admins
+          WHERE id = @id`, { id: adminId });
+        if (!user) {
+            res.status(404).json({ error: "Utente non trovato" });
+            return;
+        }
+        res.json(Object.assign({ name: user.username }, (user.avatar_url ? { avatarUrl: user.avatar_url } : {})));
     }
     catch (err) {
-        console.error("[AUTH] Errore in GET /auth/me");
+        console.error("[AUTH] Errore in GET /auth/me:", (err === null || err === void 0 ? void 0 : err.message) || err);
         res.status(500).json({ error: "Errore del server" });
     }
 }));

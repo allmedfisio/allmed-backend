@@ -1,7 +1,8 @@
 import { Router } from "express";
 import { authenticateToken, authorizeRoles } from "./auth";
-import { db } from "../firebase";
+import { query, queryOne } from "../db";
 import { isSafeLandingUrl } from "../lib/urls";
+import { mapWhatsappMessage, WhatsappMessageRow } from "../lib/rows";
 
 const FALLBACK_URL = "https://www.allmedfisio.it/";
 
@@ -21,26 +22,31 @@ export function setupMarketingRoutes(): Router {
         return;
       }
 
-      const snapshot = await db
-        .collection("whatsapp_messages")
-        .where("short_hash", "==", shortHash)
-        .limit(1)
-        .get();
+      const message = await queryOne<{
+        id: string;
+        landing_link: string;
+        clicked_at: Date | null;
+      }>(
+        `SELECT TOP (1) id, landing_link, clicked_at
+           FROM dbo.whatsapp_messages
+          WHERE short_hash = @short_hash`,
+        { short_hash: shortHash },
+      );
 
-      if (!snapshot.empty) {
-        const doc = snapshot.docs[0];
-        const data = doc.data();
-
+      if (message) {
         // Data minimization: registriamo il click, non IP e user-agent.
-        if (!data["clicked_at"]) {
-          await doc.ref.update({
-            clicked_at: new Date().toISOString(),
-          });
+        if (!message.clicked_at) {
+          await query(
+            `UPDATE dbo.whatsapp_messages
+                SET clicked_at = SYSUTCDATETIME()
+              WHERE id = @id AND clicked_at IS NULL`,
+            { id: message.id },
+          );
           console.log("[MARKETING] Click registrato");
         }
 
-        const target = isSafeLandingUrl(data["landing_link"])
-          ? data["landing_link"]
+        const target = isSafeLandingUrl(message.landing_link)
+          ? message.landing_link
           : FALLBACK_URL;
         res.redirect(302, target);
         return;
@@ -48,7 +54,7 @@ export function setupMarketingRoutes(): Router {
 
       res.redirect(302, FALLBACK_URL);
     } catch (error: any) {
-      console.error("[MARKETING] Errore redirect tracking");
+      console.error("[MARKETING] Errore redirect tracking:", error?.message);
       res.redirect(302, FALLBACK_URL);
     }
   });
@@ -66,16 +72,13 @@ export function setupMarketingRoutes(): Router {
             ? Math.min(requestedDays, 365)
             : 30;
 
-        const allSnapshot = await db
-          .collection("whatsapp_messages")
-          .orderBy("sent_at", "desc")
-          .limit(5000)
-          .get();
+        const rows = await query<WhatsappMessageRow>(
+          `SELECT TOP (5000) id, patient_name, phone, sent_at, clicked_at
+             FROM dbo.whatsapp_messages
+            ORDER BY sent_at DESC`,
+        );
 
-        const allMessages: any[] = allSnapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        }));
+        const allMessages = rows.map(mapWhatsappMessage);
 
         const total_sent = allMessages.length;
         const total_clicked = allMessages.filter((m) => m.clicked_at).length;
@@ -108,7 +111,7 @@ export function setupMarketingRoutes(): Router {
           ...counts,
         }));
 
-        const recent = allMessages.slice(0, 20).map((m: any) => ({
+        const recent = allMessages.slice(0, 20).map((m) => ({
           patient_name: m.patient_name,
           phone: m.phone,
           sent_at: m.sent_at,

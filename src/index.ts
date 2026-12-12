@@ -3,8 +3,9 @@ import cors from "cors";
 import helmet from "helmet";
 import { createServer } from "http";
 import { Server } from "socket.io";
-import path from "path";
 import { config, isOriginAllowed } from "./config";
+import { closePool } from "./db";
+import { UPLOADS_DIR } from "./lib/uploads";
 import { setupPatientRoutes } from "./routes/patients";
 import { setupDoctorRoutes } from "./routes/doctors";
 import { setupPingRoutes } from "./routes/ping";
@@ -19,6 +20,7 @@ import {
   getSalaSnapshot,
   getStudioSnapshot,
   initRealtime,
+  stopRealtime,
 } from "./realtime";
 import {
   apiLimiter,
@@ -54,10 +56,10 @@ const corsOptions: cors.CorsOptions = {
 };
 app.use(cors(corsOptions));
 
-// File statici legacy (promo ticket salvate su disco prima di Firebase Storage)
+// Immagini del ticket salvate su disco (on-prem, niente Firebase Storage).
 app.use(
   "/uploads",
-  express.static(path.join(__dirname, "uploads"), {
+  express.static(UPLOADS_DIR, {
     dotfiles: "deny",
     index: false,
     maxAge: "1h",
@@ -102,9 +104,7 @@ app.use(
         : 500;
     res.status(status).json({
       error:
-        status === 500
-          ? "Errore interno del server"
-          : "Richiesta non valida",
+        status === 500 ? "Errore interno del server" : "Richiesta non valida",
     });
   },
 );
@@ -221,6 +221,27 @@ io.on("connection", (socket) => {
   });
 });
 
-httpServer.listen(config.port, () => {
-  console.log(`🚀 Server WebSocket attivo sulla porta ${config.port}`);
+httpServer.listen(config.port, config.host, () => {
+  console.log(`🚀 Server WebSocket attivo su ${config.host}:${config.port}`);
 });
+
+// Shutdown controllato: ferma il polling e chiude il pool SQL.
+let shuttingDown = false;
+function shutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[SERVER] ${signal}: chiusura in corso...`);
+
+  stopRealtime();
+  io.close();
+
+  httpServer.close(() => {
+    void closePool().finally(() => process.exit(0));
+  });
+
+  // Non lasciare il processo appeso a connessioni keep-alive.
+  setTimeout(() => process.exit(1), 10_000).unref();
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));

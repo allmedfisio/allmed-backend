@@ -15,10 +15,14 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.setupTicketRoutes = setupTicketRoutes;
 const express_1 = __importDefault(require("express"));
 const crypto_1 = __importDefault(require("crypto"));
+const path_1 = __importDefault(require("path"));
+const fs_1 = require("fs");
 const multer_1 = __importDefault(require("multer"));
 const zod_1 = require("zod");
 const auth_1 = require("./auth");
-const firebase_1 = require("../firebase");
+const db_1 = require("../db");
+const rows_1 = require("../lib/rows");
+const uploads_1 = require("../lib/uploads");
 const urls_1 = require("../lib/urls");
 const sanitize_1 = require("../lib/sanitize");
 const router = express_1.default.Router();
@@ -75,18 +79,27 @@ const uploadSingleImage = (req, res, next) => {
         next();
     });
 };
+const TICKET_SELECT = `
+  SELECT header_image_url, header_text, footer_text, promo_html, style_json
+    FROM dbo.ticket_templates
+   WHERE id = 1`;
+function getTicket() {
+    return __awaiter(this, void 0, void 0, function* () {
+        const row = yield (0, db_1.queryOne)(TICKET_SELECT);
+        return row ? (0, rows_1.mapTicket)(row) : null;
+    });
+}
 function setupTicketRoutes() {
-    const tplRef = firebase_1.db.collection("ticketTemplates").doc("default");
-    router.get("/", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
+    router.get("/", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (_req, res) => __awaiter(this, void 0, void 0, function* () {
         try {
-            const snap = yield tplRef.get();
-            if (!snap.exists) {
+            const ticket = yield getTicket();
+            if (!ticket) {
                 return res.status(404).json({ error: "Template non trovato" });
             }
-            return res.json(snap.data());
+            return res.json(ticket);
         }
         catch (err) {
-            console.error("[TICKET] Errore GET template");
+            console.error("[TICKET] Errore GET template:", err === null || err === void 0 ? void 0 : err.message);
             return res.status(500).json({ error: "Errore server" });
         }
     }));
@@ -96,32 +109,45 @@ function setupTicketRoutes() {
             return res.status(400).json({ error: "Dati template non validi" });
         }
         const data = parsed.data;
-        const update = {};
+        const sets = [];
+        const params = {};
         if (data.headerText !== undefined) {
-            update.headerText = (0, sanitize_1.sanitizePlainText)(data.headerText);
+            sets.push("header_text = @header_text");
+            params.header_text = (0, sanitize_1.sanitizePlainText)(data.headerText);
         }
         if (data.headerImageUrl !== undefined) {
-            update.headerImageUrl = data.headerImageUrl.trim();
+            sets.push("header_image_url = @header_image_url");
+            params.header_image_url = data.headerImageUrl.trim();
         }
         if (data.promoHtml !== undefined) {
-            update.promoHtml = (0, sanitize_1.sanitizePromoHtml)(data.promoHtml);
+            sets.push("promo_html = @promo_html");
+            params.promo_html = (0, sanitize_1.sanitizePromoHtml)(data.promoHtml);
         }
         if (data.footerText !== undefined) {
-            update.footerText = (0, sanitize_1.sanitizePlainText)(data.footerText);
+            sets.push("footer_text = @footer_text");
+            params.footer_text = (0, sanitize_1.sanitizePlainText)(data.footerText);
         }
         if (data.styleJson !== undefined) {
-            update.styleJson = { primaryColor: data.styleJson.primaryColor };
+            sets.push("style_json = @style_json");
+            params.style_json = JSON.stringify({
+                primaryColor: data.styleJson.primaryColor,
+            });
         }
-        if (Object.keys(update).length === 0) {
+        if (sets.length === 0) {
             return res.status(400).json({ error: "Nessun campo da aggiornare" });
         }
+        sets.push("updated_at = SYSUTCDATETIME()");
         try {
-            yield tplRef.set(update, { merge: true });
-            const updated = yield tplRef.get();
-            return res.json(updated.data());
+            // Upsert della riga unica: se lo schema è stato eseguito la riga
+            // esiste già; questo copre anche un DB creato a mano.
+            yield (0, db_1.query)(`IF NOT EXISTS (SELECT 1 FROM dbo.ticket_templates WHERE id = 1)
+             INSERT INTO dbo.ticket_templates (id) VALUES (1);`);
+            yield (0, db_1.query)(`UPDATE dbo.ticket_templates SET ${sets.join(", ")} WHERE id = 1`, params);
+            const updated = yield getTicket();
+            return res.json(updated);
         }
         catch (err) {
-            console.error("[TICKET] Errore PUT template");
+            console.error("[TICKET] Errore PUT template:", err === null || err === void 0 ? void 0 : err.message);
             return res.status(500).json({ error: "Errore server" });
         }
     }));
@@ -134,22 +160,17 @@ function setupTicketRoutes() {
         if (!extension) {
             return res.status(400).json({ error: "Formato immagine non valido" });
         }
-        const filename = `ticket-promos/${Date.now()}_${crypto_1.default.randomUUID()}.${extension}`;
-        const fileRef = firebase_1.bucket.file(filename);
+        // Nome casuale e cartella fissa: nessun percorso controllato dal client.
+        const relativePath = `ticket-promos/${Date.now()}_${crypto_1.default.randomUUID()}.${extension}`;
+        const targetPath = path_1.default.join(uploads_1.UPLOADS_DIR, relativePath);
         try {
-            yield fileRef.save(file.buffer, {
-                resumable: false,
-                contentType: file.mimetype,
-                public: true,
-                metadata: {
-                    cacheControl: "public, max-age=31536000",
-                },
-            });
-            const publicUrl = `https://storage.googleapis.com/${firebase_1.bucket.name}/${filename}`;
+            yield fs_1.promises.mkdir(path_1.default.dirname(targetPath), { recursive: true });
+            yield fs_1.promises.writeFile(targetPath, file.buffer);
+            const publicUrl = `${(0, uploads_1.publicBaseUrl)()}/uploads/${relativePath}`;
             return res.json({ url: publicUrl });
         }
         catch (err) {
-            console.error("[TICKET] Errore upload immagine");
+            console.error("[TICKET] Errore upload immagine:", err === null || err === void 0 ? void 0 : err.message);
             return res.status(500).json({ error: "Upload failed" });
         }
     }));

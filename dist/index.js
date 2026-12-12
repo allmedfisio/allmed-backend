@@ -41,8 +41,9 @@ const cors_1 = __importDefault(require("cors"));
 const helmet_1 = __importDefault(require("helmet"));
 const http_1 = require("http");
 const socket_io_1 = require("socket.io");
-const path_1 = __importDefault(require("path"));
 const config_1 = require("./config");
+const db_1 = require("./db");
+const uploads_1 = require("./lib/uploads");
 const patients_1 = require("./routes/patients");
 const doctors_1 = require("./routes/doctors");
 const ping_1 = require("./routes/ping");
@@ -74,8 +75,8 @@ const corsOptions = {
     maxAge: 86400,
 };
 app.use((0, cors_1.default)(corsOptions));
-// File statici legacy (promo ticket salvate su disco prima di Firebase Storage)
-app.use("/uploads", express_1.default.static(path_1.default.join(__dirname, "uploads"), {
+// Immagini del ticket salvate su disco (on-prem, niente Firebase Storage).
+app.use("/uploads", express_1.default.static(uploads_1.UPLOADS_DIR, {
     dotfiles: "deny",
     index: false,
     maxAge: "1h",
@@ -106,9 +107,7 @@ app.use((err, _req, res, _next) => {
         ? err.status
         : 500;
     res.status(status).json({
-        error: status === 500
-            ? "Errore interno del server"
-            : "Richiesta non valida",
+        error: status === 500 ? "Errore interno del server" : "Richiesta non valida",
     });
 });
 // Creiamo il server HTTP e WebSocket
@@ -196,6 +195,23 @@ io.on("connection", (socket) => {
         console.log(`[WS] Client disconnesso (${user.role})`);
     });
 });
-httpServer.listen(config_1.config.port, () => {
-    console.log(`🚀 Server WebSocket attivo sulla porta ${config_1.config.port}`);
+httpServer.listen(config_1.config.port, config_1.config.host, () => {
+    console.log(`🚀 Server WebSocket attivo su ${config_1.config.host}:${config_1.config.port}`);
 });
+// Shutdown controllato: ferma il polling e chiude il pool SQL.
+let shuttingDown = false;
+function shutdown(signal) {
+    if (shuttingDown)
+        return;
+    shuttingDown = true;
+    console.log(`[SERVER] ${signal}: chiusura in corso...`);
+    (0, realtime_1.stopRealtime)();
+    io.close();
+    httpServer.close(() => {
+        void (0, db_1.closePool)().finally(() => process.exit(0));
+    });
+    // Non lasciare il processo appeso a connessioni keep-alive.
+    setTimeout(() => process.exit(1), 10000).unref();
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));

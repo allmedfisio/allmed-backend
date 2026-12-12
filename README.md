@@ -1,41 +1,42 @@
-# AllMed — Backend
+# AllMed — Backend (on-prem)
 
 API e canale realtime del gestionale della clinica **ALLMEDfisio**.
 
-Il backend è il punto di incontro di tre pezzi:
+Il backend gira sul server della clinica e usa **AllMedDB** (SQL Server) per i dati
+operativi. Medistudio (`stMedicoDB`) viene letto **in sola lettura** per agenda e
+anagrafica; la coda (`prenotato → in_attesa → in_visita → completato → in_archivio`)
+resta in AllMed.
 
 ```
-┌──────────────────────┐        HTTP + WebSocket        ┌──────────────────────┐
-│  allmed-frontend     │ ─────────────────────────────▶ │  allmed-backend      │
-│  Ionic / Angular     │ ◀───────────────────────────── │  Express + Socket.IO │
-└──────────────────────┘        eventi in tempo reale  └──────────┬───────────┘
-                                                                  │
-                                                   Firestore ◀────┤────▶ Firebase Storage
-                                                                  │
-                                                                  └────▶ OpenWA (invio WhatsApp)
-                                                                             ▲
-                                                          ┌──────────────────┴────────────┐
-                                                          │ allmed-clinic-monitor (PC sede)│
-                                                          │ avvia OpenWA e ne mostra lo    │
-                                                          │ stato, incluso il QR           │
-                                                          └────────────────────────────────┘
+┌──────────────────────┐        HTTP + WebSocket        ┌─────────────────────────────┐
+│  allmed-frontend     │ ─────────────────────────────▶ │  allmed-backend (on-prem)   │
+│  Ionic / Angular     │ ◀───────────────────────────── │  Express + Socket.IO        │
+└──────────────────────┘        eventi in tempo reale  └──────────────┬──────────────┘
+                                                                      │
+                          ┌───────────────────────────────────────────┼──────────────────┐
+                          │                                           │                  │
+                   SQL Server locale                            OpenWA :2785        /uploads
+                   ├── AllMedDB (lettura/scrittura)              (WhatsApp)         (immagini ticket)
+                   └── stMedicoDB (sola lettura, Medistudio)
 ```
 
 - **Frontend**: <https://github.com/allmedfisio/allmed-frontend>
-- **Produzione**: <https://allmed-backend.onrender.com> — `GET /ping` risponde `pong`
+- **Backend**: on-prem, raggiungibile dal frontend tramite `BACKEND_PUBLIC_URL`
 - **Monitor WhatsApp**: repo `allmed-whatsapp-monitor`, gira sul PC della clinica
+- **Unica esposizione su Internet**: OpenWA (Tailscale Funnel) e la route pubblica
+  `/r/:slug/:hash` per il tracking delle recensioni.
 
 ## Indice
 
 1. [Stack](#stack)
-2. [Avvio in locale](#avvio-in-locale)
+2. [Avvio in locale / primo setup](#avvio-in-locale--primo-setup)
 3. [Variabili d'ambiente](#variabili-dambiente)
 4. [Script](#script)
 5. [API](#api)
 6. [Autenticazione e ruoli](#autenticazione-e-ruoli)
 7. [Realtime (Socket.IO)](#realtime-socketio)
-8. [Dati su Firestore](#dati-su-firestore)
-9. [Deploy su Render](#deploy-su-render)
+8. [Dati su AllMedDB](#dati-su-allmeddb)
+9. [Deploy on-prem](#deploy-on-prem)
 10. [Diagnostica](#diagnostica)
 11. [Note di sicurezza e limiti noti](#note-di-sicurezza-e-limiti-noti)
 12. [Struttura del repository](#struttura-del-repository)
@@ -48,29 +49,89 @@ Il backend è il punto di incontro di tre pezzi:
 | TypeScript | 5.8, compilato in `dist/` |
 | Express | 5 |
 | Socket.IO | 4 |
-| firebase-admin | 13 — Firestore e Cloud Storage |
+| SQL Server | AllMedDB on-prem, driver `mssql` 11 |
 | Autenticazione | `jsonwebtoken` (JWT, 12 ore) + `bcryptjs` |
-| Upload | `multer` (in memoria, poi Cloud Storage; max 5 MB, solo immagini) |
+| Upload | `multer` (in memoria, poi disco locale; max 5 MB, solo immagini) |
 | Sicurezza HTTP | `helmet`, CORS con allowlist, `express-rate-limit` |
 | Validazione | `zod` (schemi strict) + `sanitize-html` (promo ticket) |
-| CORS | allowlist di origini (`CORS_ORIGINS`, default: hosting ufficiale + localhost) |
+| CORS | allowlist di origini (`CORS_ORIGINS`, default: localhost di sviluppo) |
 | Limite body | JSON 1 MB, form 100 KB |
+| Realtime | polling SQL ogni 2 s (configurabile) con diff e stessi eventi Socket.IO |
 
-## Avvio in locale
+## Avvio in locale / primo setup
 
-Serve un progetto Firebase con Firestore e una chiave di servizio.
+Serve un'istanza SQL Server raggiungibile e un database **AllMedDB** vuoto.
+
+### 1. Creare database, login e schema
+
+Il modo più rapido è lo script (serve un login con `dbcreator` + `securityadmin`,
+ad esempio `sa`):
+
+```powershell
+$env:SQL_ADMIN_USER = 'sa'
+$env:SQL_ADMIN_PASSWORD = '<password admin>'
+$env:DB_PASSWORD = '<password robusta per allmed_app>'
+node scripts/setup-allmed.js
+```
+
+Lo script è idempotente: crea `AllMedDB` se manca, crea o aggiorna il login
+`allmed_app`, lo aggiunge a `db_owner` e applica `docs/db/allmed-schema.sql`.
+
+In alternativa, da SSMS o `sqlcmd`, con un login privilegiato (una volta sola):
+
+```sql
+CREATE DATABASE AllMedDB;
+GO
+CREATE LOGIN allmed_app WITH PASSWORD = '<password robusta>';
+GO
+USE AllMedDB;
+CREATE USER allmed_app FOR LOGIN allmed_app;
+ALTER ROLE db_owner ADD MEMBER allmed_app;
+GO
+```
+
+Poi eseguire lo schema completo:
+
+```text
+docs/db/allmed-schema.sql        (nel workspace di progetto, accanto al backend)
+```
+
+Lo script è idempotente e non distruttivo. Crea tabelle, sequenza, indici e la vista
+`v_patients_today`. Imposta anche la compatibilità del database a 160 (SQL Server 2022),
+necessaria per sequenze e funzioni moderne.
+
+> In produzione è preferibile che `allmed_app` non sia `db_owner`: basta un ruolo con
+> `SELECT/INSERT/UPDATE/DELETE` sullo schema `dbo` e `UPDATE` sulla sequenza
+> `dbo.PatientNumberSeq`. `db_owner` serve solo per eseguire lo schema la prima volta.
+
+### 2. Configurare il backend
 
 ```bash
 npm ci
+cp .env.example .env       # PowerShell: Copy-Item .env.example .env
+```
 
-# credenziali: metti il file della service account nella root del progetto
-# (scaricabile da Firebase Console → Impostazioni progetto → Account di servizio)
-#   firebase-key.json
+Compilare almeno `JWT_SECRET_KEY`, `DB_PASSWORD` e `BACKEND_PUBLIC_URL`.
+Nessun segreto va committato: `.env` è in `.gitignore`.
 
-# variabili d'ambiente: crea .env partendo dalla tabella qui sotto
-# come minimo JWT_SECRET_KEY
+### 3. Compilare e creare il primo utente
 
+```bash
 npm run build
+
+# PowerShell
+$env:ADMIN_USERNAME = 'admin'
+$env:ADMIN_PASSWORD = 'una-password-lunga-e-casuale'
+$env:ADMIN_ROLE     = 'admin'
+npm run db:seed-admin
+```
+
+Lo script salva solo l'hash bcrypt in `dbo.admins`; la password resta nella variabile
+d'ambiente e non finisce nel repository.
+
+### 4. Avviare
+
+```bash
 npm start          # node dist/index.js
 ```
 
@@ -78,7 +139,7 @@ Il server ascolta sulla porta `PORT` (default **5000**). Verifica:
 
 ```bash
 curl http://localhost:5000/ping          # pong
-curl http://localhost:5000/ping/health   # stato Firestore + uptime
+curl http://localhost:5000/ping/health   # stato AllMedDB + uptime
 ```
 
 Per lo sviluppo con ricarica automatica:
@@ -87,53 +148,61 @@ Per lo sviluppo con ricarica automatica:
 npx ts-node-dev --respawn --transpile-only src/index.ts
 ```
 
-> Lo script `npm run dev` richiama `ts-node-dev`, che **non è tra le dipendenze** del
-> progetto: su un clone pulito fallisce. Usa `npx` come sopra, oppure `npm run build && npm start`.
-
-### Come vengono caricate le credenziali Firebase
-
-`src/firebase.ts` cerca la service account in questo ordine e si ferma al primo che trova:
-
-1. `/etc/secrets/firebase-key.json` — il Secret File montato da Render in produzione;
-2. `firebase-key.json` nella root del progetto — uso locale;
-3. la variabile d'ambiente `SERVICE_ACCOUNT_JSON` con il JSON completo.
-
-Se non trova nulla, il processo termina con un messaggio esplicito.
+> `npm run dev` richiama `ts-node-dev`, che **non è tra le dipendenze** del progetto:
+> su un clone pulito fallisce. Usa `npx` come sopra, oppure `npm run build && npm start`.
 
 ## Variabili d'ambiente
 
-Nessun valore è versionato: `.env`, `firebase-key.json` e `src/firebase-key.json` sono in `.gitignore`.
+Nessun valore è versionato: `.env`, `firebase-key.json` e `src/firebase-key.json` sono in
+`.gitignore`. Il file di riferimento è **`.env.example`**.
 
 | Nome | Obbligatoria | A cosa serve |
 |---|---|---|
-| `PORT` | no | Porta HTTP. Default `5000`; Render la imposta da sé. |
+| `PORT` | no | Porta HTTP. Default `5000`. Sul PC clinica usare `5050` (la 5000 è occupata da HelpWire). |
+| `HOST` | no | Interfaccia di ascolto. Default `0.0.0.0`; con Funnel/reverse proxy locali usare `127.0.0.1`. |
 | `JWT_SECRET_KEY` | **sì** | Segreto con cui vengono firmati i token di login. Minimo 32 caratteri; se manca o è più corto il processo termina all'avvio. Se cambia, tutti gli utenti devono rifare l'accesso. |
 | `JWT_EXPIRES_IN` | no | Durata dei token (default `12h`). |
-| `CORS_ORIGINS` | no | Elenco separato da virgole delle origini autorizzate (es. `https://allmed-manager-frontend.web.app`). Se assente usa l'allowlist predefinita con hosting ufficiale e localhost. |
-| `TRUST_PROXY` | no | Default attivo (`trust proxy = 1`), richiesto da Render per IP reali e rate limit. Impostare `false` solo se il backend è esposto direttamente senza proxy. |
-| `REALTIME_DISABLED` | no | `1` disattiva i listener Firestore e lascia le stanze vuote: serve solo ai test locali senza dati reali. |
-| `FIREBASE_STORAGE_BUCKET` | sì per gli upload | Bucket usato per le immagini promozionali dei ticket. |
-| `SERVICE_ACCOUNT_JSON` | alternativa al file | Service account in JSON su una sola riga. |
-| `BACKEND_PUBLIC_URL` | sì per il tracking | URL pubblico del backend (in produzione `https://allmed-backend.onrender.com`). Serve a costruire i link `/r/...` inseriti nei messaggi WhatsApp. Se manca, i link puntano a `localhost`. |
+| `CORS_ORIGINS` | no | Elenco separato da virgole delle origini autorizzate (es. `https://allmed.example.local`). Se assente usa l'allowlist predefinita con localhost di sviluppo. |
+| `TRUST_PROXY` | no | `true` solo se il backend sta dietro un reverse proxy fidato (IIS/Caddy/Nginx). Default **false**: senza proxy, accettare `X-Forwarded-For` permetterebbe di falsificare l'IP del rate limit. |
+| `DB_SERVER` | **sì** | Host di SQL Server. Default `localhost`. |
+| `DB_PORT` | no | Porta SQL Server. Default `1433`. |
+| `DB_NAME` | no | Nome del database. Default `AllMedDB`. |
+| `DB_USER` | **sì** | Login SQL applicativo (es. `allmed_app`). |
+| `DB_PASSWORD` | **sì** | Password del login SQL. Solo da `.env`/ambiente. |
+| `DB_ENCRYPT` | no | Crittografia della connessione. Default `true`; in LAN con certificato self-signed si può impostare `false`. |
+| `DB_TRUST_CERT` | no | Accetta certificati self-signed. Default `true`. |
+| `DB_POOL_MAX` | no | Connessioni massime nel pool. Default `10`. |
+| `DB_CONNECT_TIMEOUT_MS` | no | Timeout di connessione. Default `15000`. |
+| `DB_REQUEST_TIMEOUT_MS` | no | Timeout di una query. Default `15000`. |
+| `REALTIME_POLL_MS` | no | Intervallo di polling SQL per il realtime. Default `2000`. Sul PC clinica è impostato a **500 ms** per la reattività. |
+| `REALTIME_DISABLED` | no | `1` disattiva il polling: serve solo ai test locali senza database. |
+| `BACKEND_PUBLIC_URL` | **sì per tracking e immagini** | URL pubblico del backend. Serve a costruire i link `/r/...` dei messaggi WhatsApp e l'URL delle immagini del ticket. In produzione deve essere **HTTPS**. Se manca, usa `http://localhost:5000`. |
+| `UPLOADS_DIR` | no | Cartella scrivibile per le immagini del ticket. Default `dist/uploads` (o `src/uploads` in sviluppo). Utile se il servizio gira da una cartella in sola lettura. |
 | `OPENWA_API_URL` | sì per WhatsApp | Base URL delle API OpenWA, con `/api` finale (default `http://localhost:2785/api`). |
 | `OPENWA_API_KEY` | sì per WhatsApp | Header `X-API-Key` verso OpenWA. |
 | `OPENWA_SESSION_ID` | sì per WhatsApp | ID della sessione WhatsApp da usare per l'invio. |
-| `FIREBASE_CONFIG` | **no, anzi** | Ereditata da ambienti Firebase CLI. Se presente su Render, Firebase Admin può risultare già inizializzato con credenziali sbagliate e il login fallisce: **va rimossa**. |
-| `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` | no | Residui di configurazioni precedenti, non letti dal codice attuale. |
 
-Senza `OPENWA_API_KEY` o `OPENWA_SESSION_ID` il resto del gestionale funziona: solo l'invio WhatsApp risponde `503` con l'anteprima del messaggio.
+Senza `OPENWA_API_KEY` o `OPENWA_SESSION_ID` il resto del gestionale funziona: solo
+l'invio WhatsApp risponde `503` con l'anteprima del messaggio.
 
 ## Script
 
 | Comando | Cosa fa |
 |---|---|
-| `npm run build` | Compila `src/` in `dist/` con `tsc`. **Va eseguito prima di ogni push che modifica `src/`.** |
+| `npm run build` | Compila `src/` in `dist/` con `tsc`. **Va eseguito prima di ogni avvio che modifica `src/`.** |
 | `npm start` | Avvia `node dist/index.js`. |
 | `npm run dev` | Avvio con ricarica automatica (richiede `ts-node-dev`, vedi sopra). |
+| `npm run db:seed-admin` | Crea/aggiorna un utente in `dbo.admins` leggendo `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_ROLE`. |
+| `npm run db:setup` | Crea `AllMedDB`, il login `allmed_app` e applica lo schema con un login privilegiato (`SQL_ADMIN_USER`, `SQL_ADMIN_PASSWORD`, `DB_PASSWORD`). |
+| `npm run medistudio:preview` | Anteprima **in sola lettura** dell'agenda Medistudio, senza scrivere nulla. |
+| `npm run medistudio:sync` | Sync Medistudio → AllMedDB in **dry-run**: legge e mostra, non scrive. |
+| `npm run medistudio:sync:apply` | Applica il sync Medistudio → AllMedDB (usato dal servizio `AllMedSync`). |
+| `npm run migrate:firestore` | Migrazione Firestore → AllMedDB in **dry-run**: legge e valida, non scrive. |
+| `npm run migrate:firestore:apply` | Applica la migrazione Firestore → AllMedDB. |
 
-> **`dist/` è versionato di proposito.** Il deploy su Render si appoggia ai file compilati
-> presenti nel repository. Se modifichi `src/` e non ricompili, in produzione resta il
-> codice vecchio. Non aggiungere `dist/` al `.gitignore`.
+> **`dist/` è versionato di proposito.** Il deploy on-prem si appoggia ai file compilati
+> presenti nel repository. Se modifichi `src/` e non ricompili, il server esegue il codice
+> vecchio. Non aggiungere `dist/` al `.gitignore`.
 
 ## API
 
@@ -145,45 +214,47 @@ l'header `Authorization: Bearer <token>`; tra parentesi i ruoli ammessi.
 | Metodo | Percorso | Auth | Descrizione |
 |---|---|---|---|
 | `POST` | `/auth/login` | pubblica | Body `{ username, password }` → `{ token }` valido 12 ore. Qualsiasi credenziale errata risponde `401 { error: "Credenziali non valide" }` (nessuna distinzione tra utente assente e password sbagliata). Limitato a 10 tentativi ogni 15 minuti per IP. |
-| `GET` | `/auth/me` | qualsiasi ruolo | Profilo dell'utente del token → `{ name, avatarUrl }`. |
+| `GET` | `/auth/me` | qualsiasi ruolo | Profilo dell'utente del token → `{ name, avatarUrl }` (`avatarUrl` omesso se assente). |
 
 ### Pazienti
 
 | Metodo | Percorso | Ruoli | Descrizione |
 |---|---|---|---|
-| `POST` | `/patients` | admin, segreteria | Crea un paziente. Body: `full_name`, `assigned_doctor` (id **o** nome), `appointment_time`, `status`, `phone` (opzionale). Assegna `assigned_number` progressivo. |
+| `POST` | `/patients` | admin, segreteria | Crea un paziente. Body: `full_name`, `assigned_doctor` (id **o** nome), `appointment_time` (`YYYY-MM-DDTHH:mm[:ss]`), `status`, `phone` (opzionale). Il numero di coda è assegnato dalla sequenza `PatientNumberSeq`. |
 | `POST` | `/patients/bulk` | admin, segreteria | Import massivo: body `{ data: [...] }`, massimo **500** righe. Salta i duplicati (stesso nome + stesso orario). Risponde `{ created, processed }`. |
 | `GET` | `/patients/waiting` | admin, segreteria | Tutti i pazienti ordinati per `assigned_number`. |
-| `PUT` | `/patients/:id/call` | admin, segreteria, medico | Chiama il paziente: porta a `in_visita` e completa automaticamente l'eventuale paziente già in visita dello stesso medico. |
+| `PUT` | `/patients/:id/call` | admin, segreteria, medico | Chiama il paziente: porta a `in_visita` e completa automaticamente l'eventuale paziente già in visita dello stesso medico, in un'unica transazione. |
 | `PUT` | `/patients/:id/arrive` | admin, segreteria | Segnala l'arrivo: da `prenotato` a `in_attesa`, risolvendo e salvando `assigned_doctor_id`. `400` se il medico non è attivo. |
 | `GET` | `/patients/doctor/:doctorId` | admin, segreteria, medico | `{ current, next }`: paziente in visita e prossimo in attesa (per `appointment_time`). |
 | `GET` | `/patients/study/:studyId` | admin, segreteria, medico | **Deprecata**, risponde `410`. Usa `/patients/doctor/:doctorId`. |
 | `PUT` | `/patients/:id` | admin, segreteria | Aggiornamento parziale con whitelist: `full_name`, `assigned_doctor_name`, `appointment_time`, `phone`. Campi extra o sconosciuti vengono rifiutati con `400`. |
-| `PUT` | `/patients/:id/archive` | admin, segreteria | Archivia: `status: "in_archivio"`, `last_visit_date` odierna, `assigned_doctor_name` consolidato. |
-| `DELETE` | `/patients/:id` | admin, segreteria | Elimina il paziente. La rimozione viene propagata dal listener realtime con `patientRemoved`. |
+| `PUT` | `/patients/:id/archive` | admin, segreteria | Archivia: `status: "in_archivio"`, `last_visit_date` odierna (Europe/Rome), `assigned_doctor_name` consolidato. |
+| `DELETE` | `/patients/:id` | admin, segreteria | Elimina il paziente. La rimozione viene propagata dal polling realtime con `patientRemoved`. |
 
-> La vecchia `DELETE /patients` (svuotamento completo della collezione) è stata rimossa:
-> risponde `404`.
+> La vecchia `DELETE /patients` (svuotamento completo) è stata rimossa: risponde `404`.
 
 ### Medici
 
 | Metodo | Percorso | Ruoli | Descrizione |
 |---|---|---|---|
 | `POST` | `/doctors` | admin, segreteria | Body `{ name, study }`, entrambi obbligatori. |
-| `GET` | `/doctors/active-doctors` | tutti | Medici presenti nella collezione `doctors`. |
-| `PUT` | `/doctors/:id/call` | admin, segreteria, medico | Salva `last_patient` sul medico. Il body accetta solo `{ last_patient }`; campi extra vengono rifiutati. |
-| `DELETE` | `/doctors/:id` | admin, segreteria | Elimina il medico e porta a `completato` i suoi pazienti `in_visita`. |
-| `GET` | `/doctors/all-doctors` | admin, segreteria | Unione tra `doctor-list` e `doctors`, ordinata per cognome. I nomi presenti solo in `doctor-list` compaiono con `id: "temp-<nome>"` e `study: "N/A"`. |
-| `GET` | `/doctors/doctor-list` | admin, segreteria | Elenco dei soli nomi disponibili, in ordine alfabetico. |
-| `POST` | `/doctors/doctor-list` | admin, segreteria | Aggiunge un nome all'elenco. `400` se già presente. |
+| `GET` | `/doctors/active-doctors` | tutti | Medici attivi presenti in `dbo.doctors`. |
+| `PUT` | `/doctors/:id/call` | admin, segreteria, medico | Salva `last_patient` sul medico. Il body accetta solo `{ last_patient }`. |
+| `DELETE` | `/doctors/:id` | admin, segreteria | Elimina il medico e porta a `completato` i suoi pazienti `in_visita`, in un'unica transazione. |
+| `GET` | `/doctors/all-doctors` | admin, segreteria | Unione tra `medistudio_doctors` (attivi: `obsoleto=0`, `nascosto_agenda=0`) e i `doctors` attivi, ordinata per cognome. I medici non ancora attivi hanno `id: "medistudio-<id>"`, `study` da Medistudio e `medistudio_doctor_id`. |
+| `GET` | `/doctors/doctor-list` | admin, segreteria | Medici da `medistudio_doctors` con `{ medistudio_doctor_id, name, study }`; esclusi `obsoleto`/`nascosto_agenda` e `INFERMERIA`. |
 
 ### Ticket
 
 | Metodo | Percorso | Ruoli | Descrizione |
 |---|---|---|---|
-| `GET` | `/ticket` | admin, segreteria | Template corrente (`ticketTemplates/default`). |
+| `GET` | `/ticket` | admin, segreteria | Template corrente (`ticket_templates`, riga `id = 1`). |
 | `PUT` | `/ticket` | admin, segreteria | Aggiorna il template in merge. `headerText`/`footerText` sono ridotti a testo semplice, `promoHtml` è sanitizzato con whitelist, `headerImageUrl` deve essere HTTPS e `primaryColor` un colore hex. |
-| `POST` | `/ticket/promo-image` | admin, segreteria | `multipart/form-data`, campo `image`. Solo JPG/PNG/WEBP/GIF fino a **5 MB**, nome file UUID. Carica su Cloud Storage in `ticket-promos/` e risponde `{ url }` pubblico. |
+| `POST` | `/ticket/promo-image` | admin, segreteria | `multipart/form-data`, campo `image`. Solo JPG/PNG/WEBP/GIF fino a **5 MB**, nome file UUID. Salva in `uploads/ticket-promos/` e risponde `{ url }` pubblico (`/uploads/...`). |
+
+> Le immagini non vanno più su Cloud Storage. La cartella `uploads/` è locale e va
+> inclusa nei backup. `BACKEND_PUBLIC_URL` deve essere HTTPS perché l'URL salvato nel
+> template superi la validazione `headerImageUrl`.
 
 ### WhatsApp e marketing
 
@@ -198,8 +269,8 @@ l'header `Authorization: Bearer <token>`; tra parentesi i ruoli ammessi.
 
 | Metodo | Percorso | Auth | Descrizione |
 |---|---|---|---|
-| `GET` | `/ping` | pubblica | `pong` in testo. Usata come health check di Render. |
-| `GET` | `/ping/health` | pubblica | `{ status, firestore: { reachable, responseMs }, uptime }`. In caso di errore risponde `503` senza dettagli interni e avvia il recovery se l'errore è `PERMISSION_DENIED`. |
+| `GET` | `/ping` | pubblica | `pong` in testo. |
+| `GET` | `/ping/health` | pubblica | `{ status, database: { reachable, responseMs }, uptime }`. In caso di errore risponde `503` senza dettagli interni. |
 
 ## Autenticazione e ruoli
 
@@ -210,7 +281,7 @@ l'header `Authorization: Bearer <token>`; tra parentesi i ruoli ammessi.
 - Due middleware in `src/routes/auth.ts`: `authenticateToken` (verifica firma e scadenza,
   altrimenti `401`) e `authorizeRoles(...)` (controlla `req.user.role`, altrimenti `403`).
 - La scadenza è applicata anche ai socket: alla scadenza del JWT la connessione viene chiusa.
-- I ruoli sono un campo del documento in `admins` e sono quattro:
+- I ruoli sono un campo di `dbo.admins` e sono quattro:
 
 | Ruolo | Cosa può fare |
 |---|---|
@@ -228,7 +299,7 @@ Il server espone Socket.IO sullo stesso host e sulla stessa porta dell'API.
 Ogni connessione deve presentare un JWT valido, in uno dei due modi:
 
 ```js
-io("https://allmed-backend.onrender.com", {
+io("https://allmed.example.local", {
   transports: ["websocket"],
   auth: { token },              // preferito
 });
@@ -256,8 +327,8 @@ alfanumerici, `_` o `-`.
 | Evento | Destinatari | Payload |
 |---|---|---|
 | `doctorsSnapshot` | Ogni socket autenticato, alla connessione e a ogni modifica di `doctors` | `[{ id, name, study }]`; `last_patient` è incluso solo per `admin` e `segreteria` |
-| `patientsSnapshot` | Stanza `segreteria`, al join e alla prima lettura Firestore | Array completo dei pazienti |
-| `patientChanged` | Stanza `segreteria` | `{ id, ...campi del documento }` |
+| `patientsSnapshot` | Stanza `segreteria`, al join e alla prima lettura SQL | Array completo dei pazienti |
+| `patientChanged` | Stanza `segreteria` | Paziente completo |
 | `patientRemoved` | Stanza `segreteria` | `{ id }` |
 | `salaSnapshot` | Stanza `sala-attesa`, al join e a ogni modifica | `[{ id, assigned_number, assigned_doctor_id, status, appointment_time }]` |
 | `studioSnapshot` | Stanza `studio-<id>`, al join e a ogni modifica | `[{ id, full_name, assigned_number, assigned_doctor_id, status, appointment_time }]` |
@@ -267,7 +338,7 @@ Esempio minimo lato client:
 ```js
 import { io } from "socket.io-client";
 
-const socket = io("https://allmed-backend.onrender.com", {
+const socket = io("https://allmed.example.local", {
   transports: ["websocket"],
   auth: { token },
 });
@@ -277,22 +348,22 @@ socket.on("patientsSnapshot", (patients) => console.log(patients));
 socket.on("patientChanged", (patch) => console.log(patch));
 ```
 
-> Il listener Firestore che alimenta gli eventi è unico (`src/realtime.ts`) e viene creato
-> all'avvio. Filtra i pazienti con stato `prenotato`, `in_attesa`, `in_visita`, `completato`,
-> `in_archivio`, ordinati per `assigned_number`. Le route REST non emettono più dati dei
-> pazienti: tutto passa da qui, con payload diversi per ruolo. Se Firestore non è raggiungibile
-> all'avvio, gli elenchi restano vuoti finché il processo non viene riavviato.
+> SQL Server non ha listener push come Firestore. `src/realtime.ts` legge pazienti e
+> medici ogni `REALTIME_POLL_MS` (default 2 s), confronta lo snapshot precedente ed emette
+> solo i diff. La prima lettura riuscita popola gli elenchi; se SQL non è raggiungibile,
+> i log vengono limitati a un messaggio al minuto e il polling continua a ritentare.
 
-## Dati su Firestore
+## Dati su AllMedDB
 
-| Collezione | Campi principali |
+| Tabella | Campi principali |
 |---|---|
-| `admins` | `username`, `password` (hash bcrypt), `role`, `avatarUrl` |
-| `doctors` | `name`, `study`, campi aggiornati da `PUT /doctors/:id/call` |
-| `doctor-list` | `name` — elenco dei medici prenotabili, anche non ancora attivi |
-| `patients` | `full_name`, `assigned_number`, `appointment_time`, `status`, `assigned_doctor_name`, `assigned_doctor_id`, `phone`, `last_visit_date` |
-| `ticketTemplates/default` | template del ticket stampato |
-| `whatsapp_messages` | `patient_id`, `patient_name`, `phone`, `chat_id`, `short_hash`, `patient_slug`, `sent_at`, `message_id`, `clicked_at`, `landing_link` |
+| `dbo.admins` | `username`, `password_hash` (bcrypt), `role`, `avatar_url` |
+| `dbo.doctors` | `name`, `study`, `last_patient`, `medistudio_doctor_id` |
+| `dbo.medistudio_doctors` | `medistudio_doctor_id`, `name`, `study`, `obsoleto`, `nascosto_agenda` - medici sincronizzati da Medistudio |
+| `dbo.patients` | `full_name`, `assigned_number`, `appointment_time`, `status`, `assigned_doctor_name`, `assigned_doctor_id`, `phone`, `last_visit_date`, dati Medistudio |
+| `dbo.ticket_templates` | template del ticket stampato (riga unica `id = 1`) |
+| `dbo.whatsapp_messages` | `patient_id`, `patient_name`, `phone`, `chat_id`, `short_hash`, `patient_slug`, `sent_at`, `message_id`, `clicked_at`, `landing_link` |
+| `dbo.sync_log` | esito di ogni sync agenda Medistudio |
 
 **Ciclo di vita del paziente**
 
@@ -305,107 +376,241 @@ prenotato ──arrive──▶ in_attesa ──call──▶ in_visita ──(c
                                                                          in_archivio
 ```
 
-`assigned_number` è progressivo: viene calcolato come massimo esistente + 1 al momento
-dell'inserimento.
+`assigned_number` è globale e progressivo: lo assegna la sequenza
+`dbo.PatientNumberSeq`, in modo atomico, al momento dell'inserimento.
 
-## Deploy su Render
+**Ora e fuso**
 
-- Il servizio è collegato al branch `main`: **ogni push su `main` fa ripartire il deploy**.
-- Comando di avvio: `node dist/index.js` (`npm start`).
-- Credenziali: su Render va creato un **Secret File** chiamato `firebase-key.json`, montato
-  in `/etc/secrets/`. In alternativa si può usare la variabile `SERVICE_ACCOUNT_JSON`.
-- Variabili da impostare: `JWT_SECRET_KEY`, `BACKEND_PUBLIC_URL`, `OPENWA_API_URL`,
-  `OPENWA_API_KEY`, `OPENWA_SESSION_ID`, `FIREBASE_STORAGE_BUCKET`.
-  Consigliate: `CORS_ORIGINS` (se l'hosting cambia) e `TRUST_PROXY=false` solo se non c'è proxy.
-- **Rimuovi `FIREBASE_CONFIG`** se presente: è la causa più frequente di login rotto dopo
-  un riavvio.
+`appointment_time`, `appointment_end` e `last_visit_date` sono **ora locale Europe/Rome
+senza fuso**. Il driver restituisce un `Date` i cui componenti UTC coincidono con l'ora
+salvata: `src/lib/dates.ts` li formatta senza convertire il fuso. I timestamp tecnici
+(`sent_at`, `clicked_at`) sono UTC e vengono esposti con la `Z` finale.
 
-**Regole Firestore e Storage**
+## Deploy on-prem
 
-Il frontend non usa l'SDK Firebase: ogni accesso passa dal backend con Admin SDK. Le regole
-in `firestore.rules` e `storage.rules` negano qualsiasi accesso diretto dai client. Vanno
-pubblicate dal progetto `allmedfisio-backend`:
+### Dove gira il backend
+
+Sul PC clinica `desk` (RCAMF01, 100.86.232.104): il server SQL `MEDISTUDIO`
+(192.168.20.243) non è amministrabile dall'utente. Il backend sta in
+`C:\AllMed\backend`, ascolta su `127.0.0.1:5050` (la 5000 è occupata da
+HelpWire) ed è esposto da `tailscale funnel --bg --https=10000 5050` →
+`https://desk.taild8427a.ts.net:10000`. OpenWA resta su `desk`
+(`http://127.0.0.1:2785/api`); il SQL è raggiunto via LAN su
+`192.168.20.243:50484`.
+
+Render ora serve solo il redirect dei vecchi link `/r/...`
+(`render-redirect/`); il backend operativo è quello on-prem.
+
+Il sync Medistudio gira come servizio **`AllMedSync`** (NSSM, loop ogni 5 min,
+`dist\medistudio-sync.js --apply --loop`), log in
+`C:\AllMed\logs\medistudio-sync.log`; legge `stMedicoDB` con `stmedico_ro` e
+scrive solo su AllMedDB. I pazienti importati sono `prenotato` senza numero:
+il numero di coda viene assegnato all'arrivo.
+
+### Servizio Node
+
+Il backend deve restare attivo anche dopo il logout. Due opzioni comuni:
 
 ```bash
-firebase deploy --only firestore:rules,storage --project allmedfisio-backend
+# PM2
+npm install -g pm2
+pm2 start dist/index.js --name allmed-backend
+pm2 save
+pm2 startup
 ```
 
-**Procedura di rilascio**
+oppure **NSSM** su Windows, con:
+- *Path*: `C:\Program Files\nodejs\node.exe`
+- *Startup directory*: cartella del backend
+- *Arguments*: `dist\index.js`
+- variabili d'ambiente caricate dal `.env` nella stessa cartella.
+
+Sul PC clinica è già installato: `C:\AllMed\nssm.exe`, servizio
+**`AllMedBackend`** (LocalSystem, avvio automatico, restart su crash), log in
+`C:\AllMed\logs\backend.log` e `backend.err.log`. Il `.env` è protetto con ACL
+solo SYSTEM/Administrators.
+
+### Reverse proxy HTTPS
+
+Il frontend e il tracking devono parlare HTTPS. Esempio Caddy:
+
+```caddyfile
+allmed.example.local {
+    reverse_proxy 127.0.0.1:5000
+}
+```
+
+Con un proxy fidato impostare `TRUST_PROXY=true`, così rate limit e log vedono l'IP reale.
+
+### Rete e SQL Server
+
+- SQL Server deve ascoltare solo su localhost/LAN, **mai** esposto su Internet.
+- L'accesso remoto alla clinica passa da Tailscale/VPN, non da un port forward.
+- Sul PC clinica (`desk`) la porta **5000 è occupata da HelpWire**: usare
+  `PORT=5050`. La Funnel libera è la **10000**:
+  `tailscale funnel --bg --https=10000 5050` →
+  `https://desk.taild8427a.ts.net:10000`.
+- L'utente `stmedico_ro` serve solo al job di sync Medistudio (fase 5) ed è read-only.
+- Timezone del server Windows: **Europe/Rome**, per coerenza con gli orari salvati.
+
+### Backup
+
+Includere nei backup:
+- `AllMedDB` (backup SQL Server pianificato o maintenance plan);
+- la cartella `uploads/` (immagini dei ticket).
+
+Esempio di backup manuale:
+
+```sql
+BACKUP DATABASE AllMedDB
+TO DISK = 'D:\Backup\AllMedDB.bak'
+WITH INIT, COMPRESSION, CHECKSUM;
+```
+
+### Procedura di rilascio
 
 ```bash
-npm run build                 # ricompila dist/
+npm ci
+npm run build
 git add -A
 git commit -m "feat: ..."
-git push origin main          # parte il deploy automatico
+git push
 ```
 
-Verifica dopo il deploy (attendi la fine del build nella dashboard Render):
+Sul server: aggiornare i file, eseguire `npm ci` e `npm run build` (TypeScript è una
+dipendenza di sviluppo), quindi riavviare il servizio (`pm2 restart allmed-backend` o NSSM).
+In alternativa si compila sulla macchina di sviluppo e si copiano `dist/` e le dipendenze
+di produzione.
+
+Verifica:
 
 ```bash
-curl https://allmed-backend.onrender.com/ping         # pong
-curl https://allmed-backend.onrender.com/ping/health  # status ok
+curl https://allmed.example.local/ping         # pong
+curl https://allmed.example.local/ping/health  # status ok
 ```
-
-**Rollback**: dalla dashboard Render, *Deploys* → seleziona il deploy precedente →
-*Redeploy*. In alternativa `git revert <commit>` e push.
-
-> Il piano gratuito di Render mette il servizio in pausa dopo un periodo di inattività:
-> la prima richiesta dopo la pausa può richiedere 30-60 secondi. Non è un guasto.
 
 ## Diagnostica
 
 | Sintomo | Causa probabile | Rimedio |
 |---|---|---|
-| Il login risponde `500` con `PERMISSION_DENIED` | Token OAuth2 di Firestore scaduto | Il codice tenta da solo `recoverFirestoreAuth()`; se persiste, riavvia il servizio da Render. |
-| Il login risponde `500` dopo un riavvio | `FIREBASE_CONFIG` presente su Render | Rimuovi la variabile e ridispiega. |
 | Il processo non parte: `[CONFIG] JWT_SECRET_KEY ...` | Variabile mancante o più corta di 32 caratteri | Imposta un segreto adeguato (`openssl rand -hex 64`). |
-| `401 Credenziali non valide` con credenziali giuste | Utente assente in `admins`, password errata o progetto Firebase sbagliato | Controlla `project_id` nella chiave di servizio e il contenuto di `admins`. Il messaggio è volutamente generico. |
+| `[DB] Configurazione mancante: imposta DB_USER e DB_PASSWORD` | `.env` incompleto | Compila `DB_USER` e `DB_PASSWORD`. |
+| `[DB] Connessione fallita` | SQL Server spento, porta errata, firewall, login/password errati | Verifica `DB_SERVER`, `DB_PORT`, servizio SQL e credenziali. |
+| `/ping/health` risponde `503` | Database non raggiungibile | Guarda i log `[DB]` e `[HEALTH]`. |
+| `401 Credenziali non valide` con credenziali giuste | Utente assente in `dbo.admins` o password errata | Crea/aggiorna l'utente con `npm run db:seed-admin`. Il messaggio è volutamente generico. |
 | `401 Sessione non valida o scaduta` | Header mancante o token scaduto (12 ore) | Rifai il login. |
-| `403 Permesso negato` | Ruolo dell'utente non ammesso | Controlla il campo `role` in `admins`. |
-| `429 Troppi tentativi` | Rate limit login (10/15 min) o API (600/min) | Attendi la finestra; verifica che `TRUST_PROXY` sia corretto su Render. |
-| Il browser blocca le chiamate con errore CORS | Origine non inclusa in `CORS_ORIGINS` | Aggiungi l'origine esatta (schema + host, senza slash finale) e ridispiega. |
+| `403 Permesso negato` | Ruolo dell'utente non ammesso | Controlla `role` in `dbo.admins`. |
+| `429 Troppi tentativi` | Rate limit login (10/15 min) o API (600/min) | Attendi la finestra; verifica `TRUST_PROXY`. |
+| Il browser blocca le chiamate con errore CORS | Origine non inclusa in `CORS_ORIGINS` | Aggiungi l'origine esatta (schema + host, senza slash finale) e riavvia. |
 | Socket rifiutato con `unauthorized` | Token assente, scaduto o firmato con un altro segreto | Rifai il login; se hai cambiato `JWT_SECRET_KEY`, tutti i token sono invalidati. |
 | L'invio WhatsApp risponde `503` | `OPENWA_API_KEY` o `OPENWA_SESSION_ID` mancanti | Configura le variabili; verifica lo stato con `GET /whatsapp/status`. |
 | L'invio WhatsApp risponde `502` | OpenWA irraggiungibile o sessione disaccoppiata | Apri il monitor sul PC della clinica: se la card dice "QR da scansionare", usa **Mostra QR**. |
-| I link nei messaggi puntano a `localhost` | `BACKEND_PUBLIC_URL` non impostata | Impostala su Render e ridispiega. |
-| I link di tracking portano sempre alla home del sito | `short_hash` non trovato in `whatsapp_messages` | Controlla che il documento sia stato salvato: l'errore di Firestore sull'invio viene loggato ma non blocca il messaggio. |
-| Il frontend non vede gli aggiornamenti in tempo reale | Socket non connesso o listener Firestore caduto | Controlla i log Render per `[WS] Client connesso` e `[onSnapshot] Errore listener`. |
+| I link nei messaggi puntano a `localhost` | `BACKEND_PUBLIC_URL` non impostata | Impostala sull'URL HTTPS del backend. |
+| I link di tracking portano sempre alla home del sito | `short_hash` non trovato in `whatsapp_messages` | Controlla il record; un errore di inserimento viene loggato ma non blocca il messaggio. |
+| Il frontend non vede gli aggiornamenti in tempo reale | Socket non connesso o polling SQL in errore | Controlla i log `[WS] Client connesso` e `[REALTIME]`. |
+| Le immagini del ticket non si vedono | `uploads/` mancante o `BACKEND_PUBLIC_URL` errata | Verifica la cartella e l'URL restituito da `POST /ticket/promo-image`. |
 
 ## Note di sicurezza e limiti noti
 
 **Misure attive**
 
 - **CORS con allowlist**: solo le origini configurate ricevono gli header CORS; il default
-  copre hosting ufficiale e sviluppo locale. Non è una difesa per client non-browser: la
-  protezione reale resta il JWT.
+  copre lo sviluppo locale. Non è una difesa per client non-browser: la protezione reale
+  resta il JWT.
 - **Socket autenticato**: handshake JWT, stanze per ruolo, payload minimi, chiusura alla
   scadenza del token.
 - **Helmet** con `x-powered-by` disattivato, limiti body, 404/error handler JSON senza stack
   trace, rate limit su login, API e invio WhatsApp.
-- **Validazione e whitelist** con zod su pazienti, medici, ticket e WhatsApp; `PUT /patients/:id`
-  non accetta più campi arbitrari.
+- **Validazione e whitelist** con zod su pazienti, medici, ticket e WhatsApp;
+  `PUT /patients/:id` non accetta campi arbitrari.
+- **Query parametrizzate**: nessun valore interpolato nelle stringhe SQL.
+- **Transazioni** per chiamata paziente e rimozione medico.
 - **XSS ticket**: la promo è sanitizzata due volte (backend con whitelist, frontend con
   DOMPurify) e la stampa usa DOM/`textContent`, non `document.write`.
-- **Upload**: solo immagini, max 5 MB, nome file UUID.
-- **Segreti**: nessun default hardcoded nel codice; `JWT_SECRET_KEY` è obbligatoria e validata
-  all'avvio. Le credenziali Firebase non vengono loggate.
-- **Regole Firebase deny-all** per Firestore e Storage.
-- **Data minimization**: il tracking WhatsApp non salva più IP e user agent.
+- **Upload**: solo immagini, max 5 MB, nome file UUID, cartella fissa.
+- **Segreti**: nessuna password nel repository; `JWT_SECRET_KEY` è obbligatoria e validata
+  all'avvio; `DB_PASSWORD` arriva solo dall'ambiente.
+- **Data minimization**: il tracking WhatsApp non salva IP e user agent.
 
 **Limiti residui**
 
 - **JWT in `localStorage`**: resta esposto a XSS; la CSP dell'hosting riduce la superficie ma
-  non sostituisce un refresh token in cookie `HttpOnly` (fuori scope Blocco A).
+  non sostituisce un refresh token in cookie `HttpOnly`.
 - **Nessuna revoca token**: per invalidare tutti i token bisogna cambiare `JWT_SECRET_KEY`.
 - **`dist/` versionato**: necessario al deploy, ma significa che il codice eseguibile è nel
   repository. Non committare mai `dist/` senza il corrispondente `src/`.
-- **`/uploads` è una rotta statica legacy**: le immagini promozionali oggi vanno su Cloud
-  Storage. I file in `src/uploads/` sono storici; una promo che punta ancora a un URL locale
-  non viene più stampata (servono URL HTTPS).
-- **Nessun test automatico**: `npm test` è il placeholder di npm. Gli smoke test del Blocco A
-  sono stati eseguiti manualmente con `REALTIME_DISABLED=1`.
+- **Polling realtime**: ogni 2 s vengono riletti tutti i pazienti. Con volumi molto grandi
+  (decine di migliaia di righe) andrà introdotta una finestra temporale o il change tracking.
+- **Nessun test automatico**: `npm test` è il placeholder di npm. La migrazione SQL è stata
+  validata con smoke test e con un test di sintassi su tabelle temporanee.
+- **Migrazione dati Firestore**: non automatica. Vedi la sezione seguente.
 - **Dipendenze**: `npm audit` segnala vulnerabilità note (soprattutto transitive); la
-  revisione è rimandata al Blocco C insieme agli aggiornamenti Angular/Electron.
+  revisione è rimandata insieme agli aggiornamenti Angular/Electron.
+
+### Migrazione dei dati Firestore
+
+Il codice non usa più Firestore, ma i dati storici non vengono copiati da soli. Da decidere
+prima del go-live:
+
+| Collezione | Migrare? | Perché |
+|---|---|---|
+| `admins` | **sì** (o ricreare con `db:seed-admin`) | Senza utenti non si può fare login. Gli hash bcrypt sono compatibili. |
+| `doctors`, `doctor-list` | **sì** | Storico: i `doctors` attivi e la vecchia `doctor-list`; oggi la lista medici arriva da `medistudio_doctors`. |
+| `ticketTemplates/default` | **sì** | Altrimenti il ticket riparte dai valori di default. |
+| `whatsapp_messages` | **sì se** i vecchi link `/r/...` devono continuare a funzionare | Conserva gli `short_hash` già inviati (anche quelli storici da 8 caratteri) e le statistiche. |
+| `patients` | consigliato | Conserva archivio/follow-up e la coda in corso. |
+
+Fino a quando la migrazione non è fatta, il nuovo `AllMedDB` parte vuoto: l'unico dato
+indispensabile è almeno un utente creato con `npm run db:seed-admin`. Se invece migri gli
+admin da Firestore, `db:seed-admin` non serve (usalo solo per aggiungere o resettare un
+utente in seguito).
+
+**Procedura consigliata**
+
+1. Crea `AllMedDB`, il login `allmed_app` ed esegui `docs/db/allmed-schema.sql`
+   (oppure `node scripts/setup-allmed.js`, che fa tutto con un login
+   privilegiato).
+2. Compila `DB_*` nel `.env` e verifica con `npm run build` + `npm start` (poi ferma).
+3. Ferma il backend su Render e quello on-prem: durante la migrazione non devono
+   esserci scritture concorrenti su Firestore né sul nuovo DB.
+4. Controlla i conteggi di origine:
+   ```bash
+   node scripts/migrate-firestore.js --inventory
+   ```
+5. Esegui il dry-run e leggi il riepilogo:
+   ```bash
+   npm run migrate:firestore
+   ```
+6. Applica:
+   ```bash
+   npm run migrate:firestore:apply
+   ```
+7. Verifica i conteggi in SQL:
+   ```sql
+   SELECT 'admins', COUNT(*) FROM dbo.admins
+   UNION ALL SELECT 'doctors', COUNT(*) FROM dbo.doctors
+   UNION ALL SELECT 'medistudio_doctors', COUNT(*) FROM dbo.medistudio_doctors
+   UNION ALL SELECT 'patients', COUNT(*) FROM dbo.patients
+   UNION ALL SELECT 'whatsapp_messages', COUNT(*) FROM dbo.whatsapp_messages;
+   ```
+8. Riavvia il backend on-prem e passa il frontend all'URL locale (fase 7).
+
+La migrazione è **idempotente**: i medici già presenti vengono riusati per nome, i pazienti
+per nome + orario, i messaggi WhatsApp per `short_hash`. Puoi rieseguirla se si interrompe.
+Lo script conserva anche gli `short_hash` storici da 8 caratteri, quindi i link `/r/...`
+già inviati continuano a funzionare.
+
+> Dopo la migrazione gli utenti devono **rifare il login**: gli admin ricevono nuovi UUID
+> (gli ID Firestore non sono UUID) e i vecchi token non trovano più il profilo.
+
+> Lo script richiede `firebase-admin`, presente tra le `devDependencies`. Dopo la
+> migrazione puoi rimuoverlo con `npm uninstall -D firebase-admin`; il backend non lo usa
+> a runtime.
+>
+> La migrazione **non scarica i file** di Firebase Storage: se il template del ticket o la
+> promo contengono immagini su `storage.googleapis.com`, ricaricale con
+> `POST /ticket/promo-image` (finiscono in `uploads/`) e aggiorna il template prima di
+> spegnere Firebase.
 
 ## Struttura del repository
 
@@ -413,12 +618,15 @@ curl https://allmed-backend.onrender.com/ping/health  # status ok
 src/
   index.ts              avvio Express, Helmet/CORS/rate limit, Socket.IO autenticato
   config.ts             validazione env (JWT, CORS, trust proxy, realtime)
-  realtime.ts           listener Firestore unico e payload per ruolo
-  firebase.ts           init Firebase Admin, caricamento credenziali, auto-recovery
+  db.ts                 pool SQL Server, query parametrizzate, transazioni
+  realtime.ts           polling SQL e payload per ruolo
   middleware/
     rateLimit.ts        limiter login, API e WhatsApp
   lib/
+    dates.ts            conversioni datetime2 locale / UTC, UUID, data odierna
+    rows.ts             mapper righe SQL → contratto API
     sanitize.ts         sanitizzazione HTML/testo del ticket
+    uploads.ts          cartella upload e URL pubblico
     urls.ts             allowlist landing e immagini HTTPS
   routes/
     auth.ts             login, me, middleware token e ruoli
@@ -428,9 +636,19 @@ src/
     whatsapp.ts         invio messaggi e stato OpenWA
     marketing.ts        redirect di tracking e statistiche
     ping.ts             health check
+scripts/
+  seed-admin.js         crea/aggiorna un utente in dbo.admins
+  medistudio-preview.js anteprima read-only dell'agenda Medistudio
+  migrate-firestore.js  migrazione una tantum Firestore -> AllMedDB (dry-run/apply)
 dist/                   output di `tsc`, versionato (usato dal deploy)
-firestore.rules         deny-all accesso diretto Firestore
-storage.rules           deny-all accesso diretto Storage
-firebase.json           configurazione regole Firebase CLI
+uploads/                immagini ticket (runtime, ignorata da git)
+.env.example            tutte le variabili, senza segreti
 tsconfig.json
 ```
+
+## File Firebase legacy
+
+`firebase.json`, `firestore.rules`, `storage.rules` e `.firebaserc` restano nel repository
+solo come riferimento storico: il backend non li usa più. `firebase-key.json` e
+`src/firebase-key.json` sono credenziali e restano in `.gitignore`: non vanno committate
+né rimosse senza aver prima verificato che non servano ad altri servizi.

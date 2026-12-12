@@ -17,7 +17,8 @@ const express_1 = require("express");
 const crypto_1 = __importDefault(require("crypto"));
 const zod_1 = require("zod");
 const auth_1 = require("./auth");
-const firebase_1 = require("../firebase");
+const db_1 = require("../db");
+const dates_1 = require("../lib/dates");
 const urls_1 = require("../lib/urls");
 const sendSchema = zod_1.z
     .object({
@@ -77,7 +78,7 @@ function setupWhatsappRoutes() {
                 .replace(/[^a-z0-9\-]/g, "")
                 .replace(/-+/g, "-")
                 .replace(/^-|-$/g, "")
-                .slice(0, 60);
+                .slice(0, 60) || "paziente";
             // 64 bit casuali: lookup praticamente senza collisioni.
             const shortHash = crypto_1.default.randomBytes(8).toString("hex");
             const trackingLink = `${BACKEND_URL}/r/${patientSlug}/${shortHash}`;
@@ -114,23 +115,31 @@ function setupWhatsappRoutes() {
             }
             const result = yield response.json();
             console.log(`[WA] Messaggio inviato correttamente`);
-            /* ── Salva tracciamento su Firestore ── */
+            /* ── Salva tracciamento su AllMedDB ── */
             try {
-                yield firebase_1.db.collection("whatsapp_messages").add({
-                    patient_id: patientId || null,
+                yield (0, db_1.query)(`INSERT INTO dbo.whatsapp_messages
+             (patient_id, patient_name, phone, chat_id, short_hash,
+              patient_slug, message_id, landing_link)
+           VALUES
+             (@patient_id, @patient_name,
+              @phone, @chat_id, @short_hash, @patient_slug, @message_id,
+              @landing_link)`, {
+                    // L'id arriva dal frontend: se non è un UUID valido lo si salva
+                    // come NULL, evitando errori di conversione SQL.
+                    patient_id: patientId && (0, dates_1.isUuid)(patientId) ? patientId : null,
                     patient_name: patientName,
                     phone: phoneNumber,
                     chat_id: chatId,
                     short_hash: shortHash,
                     patient_slug: patientSlug,
-                    sent_at: new Date().toISOString(),
-                    message_id: result.id || null,
-                    clicked_at: null,
+                    message_id: result.id != null ? String(result.id) : null,
                     landing_link: finalLandingLink,
                 });
             }
-            catch (firestoreErr) {
-                console.error("⚠️ Errore salvataggio tracciamento Firestore:", (firestoreErr === null || firestoreErr === void 0 ? void 0 : firestoreErr.code) || (firestoreErr === null || firestoreErr === void 0 ? void 0 : firestoreErr.message));
+            catch (dbErr) {
+                // L'invio è già avvenuto: un errore di tracciamento non deve
+                // trasformarsi in un errore per l'utente.
+                console.error("⚠️ Errore salvataggio tracciamento:", (dbErr === null || dbErr === void 0 ? void 0 : dbErr.message) || dbErr);
             }
             res.json({
                 success: true,
@@ -162,7 +171,10 @@ function setupWhatsappRoutes() {
             res.json({ connected: true, session: data });
         }
         catch (error) {
-            res.json({ connected: false, error: "Connessione OpenWA non disponibile" });
+            res.json({
+                connected: false,
+                error: "Connessione OpenWA non disponibile",
+            });
         }
     }));
     return router;

@@ -1,46 +1,36 @@
 import express from "express";
-import { db, isPermissionDenied, recoverFirestoreAuth } from "../firebase";
+import { queryOne } from "../db";
 
 const router = express.Router();
 
 export function setupPingRoutes() {
   // Ping base
-  router.get("/", async (req, res) => {
+  router.get("/", async (_req, res) => {
     res.status(200).send("pong");
   });
 
-  // Health check con test Firestore + auto-recovery su auth scaduta
-  router.get("/health", async (req, res) => {
+  // Health check: verifica che AllMedDB risponda.
+  router.get("/health", async (_req, res) => {
     try {
-      const t0 = Date.now();
-      await db.collection("admins").limit(1).get();
-      const firestoreMs = Date.now() - t0;
+      const startedAt = Date.now();
+      await queryOne(`SELECT TOP (1) id FROM dbo.admins`);
+      const responseMs = Date.now() - startedAt;
 
       res.json({
         status: "ok",
-        firestore: {
+        database: {
           reachable: true,
-          responseMs: firestoreMs,
+          responseMs,
         },
         uptime: process.uptime(),
       });
     } catch (err: any) {
-      console.error(
-        "[HEALTH] /ping/health Firestore error:",
-        err?.code || err?.message,
-      );
-
-      if (isPermissionDenied(err)) {
-        console.warn("[HEALTH] Rilevato PERMISSION_DENIED, avvio recovery...");
-        recoverFirestoreAuth().then((ok) => {
-          console.log("[HEALTH] Recovery", ok ? "riuscito ✅" : "fallito ❌");
-        });
-      }
+      console.error("[HEALTH] Errore database:", err?.message || err);
 
       // Nessun dettaglio interno (codici, messaggi, conteggi) verso l'esterno.
       res.status(503).json({
         status: "error",
-        firestore: {
+        database: {
           reachable: false,
         },
       });

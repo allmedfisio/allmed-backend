@@ -12,9 +12,15 @@ firebase-debug.*.log*
 
 # Credenziali (NON COMMITTARE)
 .env
+.env.local
 firebase-key.json
 src/firebase-key.json
 test-file-key.js
+
+# Upload locali (immagini ticket): restano sul server, non nel repository
+uploads/
+src/uploads/
+dist/uploads/
 
 # IDE
 .idea/
@@ -48,5 +54,5 @@ Thumbs.db
 
 # NOTA: dist/ è volutamente NON ignorata.
 # I file compilati sono committati insieme ai sorgenti perché il deploy
-# su Render si appoggia a dist/. Dopo ogni modifica a src/ va eseguito
+# on-prem si appoggia a dist/. Dopo ogni modifica a src/ va eseguito
 # `npm run build` e vanno committati anche i file in dist/.

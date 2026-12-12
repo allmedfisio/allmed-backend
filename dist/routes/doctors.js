@@ -16,15 +16,14 @@ exports.setupDoctorRoutes = setupDoctorRoutes;
 const express_1 = __importDefault(require("express"));
 const zod_1 = require("zod");
 const auth_1 = require("./auth");
-const firebase_1 = require("../firebase");
+const db_1 = require("../db");
+const dates_1 = require("../lib/dates");
 const router = express_1.default.Router();
 const createDoctorSchema = zod_1.z
     .object({
     name: zod_1.z.string().trim().min(1).max(200),
-    study: zod_1.z.union([
-        zod_1.z.string().trim().min(1).max(50),
-        zod_1.z.number().finite(),
-    ]),
+    study: zod_1.z.union([zod_1.z.string().trim().min(1).max(50), zod_1.z.number().finite()]),
+    medistudio_doctor_id: zod_1.z.number().int().positive().optional(),
 })
     .strict();
 const lastPatientSchema = zod_1.z
@@ -32,11 +31,13 @@ const lastPatientSchema = zod_1.z
     last_patient: zod_1.z.string().trim().min(1).max(200),
 })
     .strict();
-const doctorNameSchema = zod_1.z
-    .object({
-    name: zod_1.z.string().trim().min(1).max(200),
-})
-    .strict();
+function extractLastName(fullName) {
+    const cleanName = fullName
+        .replace(/^(Dott\.|Dott\.ssa|D\.O\.)\s*/i, "")
+        .trim();
+    const parts = cleanName.split(/\s+/);
+    return (parts[0] || "").toLowerCase();
+}
 function setupDoctorRoutes() {
     // Aggiungere un nuovo medico
     router.post("/", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
@@ -47,15 +48,19 @@ function setupDoctorRoutes() {
                 .json({ error: "Nome e studio sono obbligatori" });
         }
         try {
-            const { name, study } = parsed.data;
-            const newDoctorRef = yield firebase_1.db
-                .collection("doctors")
-                .add({ name, study });
-            const newDoctor = yield newDoctorRef.get();
-            res.json(Object.assign({ id: newDoctorRef.id }, newDoctor.data()));
+            const { name, study, medistudio_doctor_id } = parsed.data;
+            const rows = yield (0, db_1.query)(`INSERT INTO dbo.doctors (name, study, medistudio_doctor_id)
+           OUTPUT INSERTED.id, INSERTED.name, INSERTED.study,
+                  INSERTED.medistudio_doctor_id
+           VALUES (@name, @study, @medistudio_doctor_id)`, {
+                name,
+                study: String(study),
+                medistudio_doctor_id: medistudio_doctor_id !== null && medistudio_doctor_id !== void 0 ? medistudio_doctor_id : null,
+            });
+            res.json(rows[0]);
         }
         catch (err) {
-            console.error("[DOCTORS] Errore creazione medico");
+            console.error("[DOCTORS] Errore creazione medico:", err === null || err === void 0 ? void 0 : err.message);
             res.status(500).json({ error: "Errore nel server" });
         }
     }));
@@ -63,22 +68,26 @@ function setupDoctorRoutes() {
     router.get("/active-doctors", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria", "medico", "sala-attesa"), (req, res) => __awaiter(this, void 0, void 0, function* () {
         var _a, _b;
         try {
-            const doctorsSnap = yield firebase_1.db.collection("doctors").get();
+            const rows = yield (0, db_1.query)(`SELECT id, name, study, last_patient
+             FROM dbo.doctors
+            ORDER BY created_at ASC, id ASC`);
             const includeLastPatient = ((_a = req.user) === null || _a === void 0 ? void 0 : _a.role) === "admin" || ((_b = req.user) === null || _b === void 0 ? void 0 : _b.role) === "segreteria";
-            const doctors = doctorsSnap.docs.map((doc) => {
+            const doctors = rows.map((row) => {
                 var _a;
-                const data = doc.data();
-                const base = {
-                    id: doc.id,
-                    name: data.name,
-                    study: data.study,
+                const doctor = {
+                    id: row.id,
+                    name: row.name,
+                    study: row.study,
                 };
-                return includeLastPatient
-                    ? Object.assign(Object.assign({}, base), { last_patient: (_a = data.last_patient) !== null && _a !== void 0 ? _a : null }) : base;
+                if (includeLastPatient) {
+                    doctor.last_patient = (_a = row.last_patient) !== null && _a !== void 0 ? _a : null;
+                }
+                return doctor;
             });
             res.json(doctors);
         }
         catch (err) {
+            console.error("[DOCTORS] Errore active-doctors:", err === null || err === void 0 ? void 0 : err.message);
             res.status(500).json({ error: "Errore nel server" });
         }
     }));
@@ -89,119 +98,121 @@ function setupDoctorRoutes() {
             res.status(400).json({ error: "Dati non validi" });
             return;
         }
+        const id = String(req.params.id);
+        if (!(0, dates_1.isUuid)(id)) {
+            res.status(404).json({ error: "Medico non trovato" });
+            return;
+        }
         try {
-            const id = req.params.id;
-            const doctorRef = firebase_1.db.collection("doctors").doc(id);
-            const doctorSnap = yield doctorRef.get();
-            if (!doctorSnap.exists) {
+            const updated = yield (0, db_1.query)(`UPDATE dbo.doctors
+              SET last_patient = @last_patient,
+                  updated_at = SYSUTCDATETIME()
+            OUTPUT INSERTED.id
+            WHERE id = @id`, { id, last_patient: parsed.data.last_patient });
+            if (updated.length === 0) {
                 res.status(404).json({ error: "Medico non trovato" });
                 return;
             }
-            yield doctorRef.update({ last_patient: parsed.data.last_patient });
             res.json({
                 message: "Paziente aggiunto come ultimo paziente al medico",
             });
         }
         catch (err) {
-            console.error("[DOCTORS] Errore aggiornamento ultimo paziente");
+            console.error("[DOCTORS] Errore aggiornamento ultimo paziente:", err === null || err === void 0 ? void 0 : err.message);
             res.status(500).json({ error: "Errore nel server" });
         }
     }));
     // Rimuovere un medico dalla lista
     router.delete("/:id", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
-        const { id } = req.params;
+        const id = String(req.params.id);
+        // Idempotente come Firestore: un id inesistente non è un errore.
+        if (!(0, dates_1.isUuid)(id)) {
+            res.json({ message: "Medico rimosso" });
+            return;
+        }
         try {
-            yield firebase_1.db.collection("doctors").doc(id).delete();
-            const patientsRef = firebase_1.db.collection("patients");
-            const inVisitaSnap = yield patientsRef
-                .where("assigned_doctor_id", "==", id)
-                .where("status", "==", "in_visita")
-                .get();
-            if (!inVisitaSnap.empty) {
-                const batch = firebase_1.db.batch();
-                inVisitaSnap.docs.forEach((pDoc) => {
-                    batch.update(pDoc.ref, { status: "completato" });
+            yield (0, db_1.withTransaction)((transaction) => __awaiter(this, void 0, void 0, function* () {
+                // Prima chiudiamo le visite in corso: il FK ON DELETE SET NULL
+                // azzererebbe assigned_doctor_id e perderemmo il collegamento.
+                yield (0, db_1.txQuery)(transaction, `UPDATE dbo.patients
+                SET status = 'completato', updated_at = SYSUTCDATETIME()
+              WHERE assigned_doctor_id = @doctor_id
+                AND status = 'in_visita'`, { doctor_id: id });
+                yield (0, db_1.txQuery)(transaction, `DELETE FROM dbo.doctors WHERE id = @id`, {
+                    id,
                 });
-                yield batch.commit();
-            }
+            }));
             res.json({ message: "Medico rimosso" });
         }
         catch (err) {
-            console.error("[DOCTORS] Errore rimozione medico");
+            console.error("[DOCTORS] Errore rimozione medico:", err === null || err === void 0 ? void 0 : err.message);
             res.status(500).json({ error: "Errore nel server" });
         }
     }));
     // ========== DOCTOR-LIST Routes ==========
     // Ottenere TUTTI i medici con i loro dati (sia attivi che non)
-    router.get("/all-doctors", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
+    router.get("/all-doctors", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (_req, res) => __awaiter(this, void 0, void 0, function* () {
         try {
-            const doctorListSnap = yield firebase_1.db.collection("doctor-list").get();
-            const doctorNames = doctorListSnap.docs.map((doc) => doc.data().name);
-            const doctorsSnap = yield firebase_1.db.collection("doctors").get();
-            const doctorsData = doctorsSnap.docs.reduce((acc, doc) => {
-                acc[doc.data().name] = Object.assign({ id: doc.id }, doc.data());
-                return acc;
-            }, {});
-            const allDoctors = doctorNames.map((name) => {
-                if (doctorsData[name]) {
-                    return doctorsData[name];
+            const medistudioDoctors = yield (0, db_1.query)(`SELECT medistudio_doctor_id, name, study
+             FROM dbo.medistudio_doctors
+            WHERE obsoleto = 0 AND nascosto_agenda = 0`);
+            const activeDoctors = yield (0, db_1.query)(`SELECT id, name, study, medistudio_doctor_id FROM dbo.doctors`);
+            const byName = new Map(activeDoctors.map((doctor) => [
+                doctor.name,
+                {
+                    id: doctor.id,
+                    name: doctor.name,
+                    study: doctor.study,
+                    medistudio_doctor_id: doctor.medistudio_doctor_id,
+                },
+            ]));
+            const allDoctors = medistudioDoctors.map((doctor) => {
+                var _a;
+                const active = byName.get(doctor.name);
+                if (active) {
+                    return {
+                        id: active.id,
+                        name: active.name,
+                        study: active.study,
+                        medistudio_doctor_id: (_a = active.medistudio_doctor_id) !== null && _a !== void 0 ? _a : doctor.medistudio_doctor_id,
+                    };
                 }
-                return { id: `temp-${name}`, name, study: "N/A" };
+                return {
+                    id: `medistudio-${doctor.medistudio_doctor_id}`,
+                    name: doctor.name,
+                    study: doctor.study || "N/A",
+                    medistudio_doctor_id: doctor.medistudio_doctor_id,
+                };
             });
-            const extractLastName = (fullName) => {
-                const cleanName = fullName
-                    .replace(/^(Dott\.|Dott\.ssa|D\.O\.)\s*/i, "")
-                    .trim();
-                const parts = cleanName.split(/\s+/);
-                return parts[0].toLowerCase();
-            };
-            allDoctors.sort((a, b) => {
-                const lastNameA = extractLastName(a.name);
-                const lastNameB = extractLastName(b.name);
-                return lastNameA.localeCompare(lastNameB, "it");
-            });
+            for (const active of activeDoctors) {
+                if (!allDoctors.some((d) => d.name === active.name)) {
+                    allDoctors.push({
+                        id: active.id,
+                        name: active.name,
+                        study: active.study,
+                        medistudio_doctor_id: active.medistudio_doctor_id,
+                    });
+                }
+            }
+            allDoctors.sort((a, b) => extractLastName(a.name).localeCompare(extractLastName(b.name), "it"));
             res.json(allDoctors);
         }
         catch (err) {
-            console.error("[DOCTORS] Errore recuperando all-doctors");
+            console.error("[DOCTORS] Errore all-doctors:", err === null || err === void 0 ? void 0 : err.message);
             res.status(500).json({ error: "Errore nel server" });
         }
     }));
     // Ottenere la lista di tutti i nomi dei medici disponibili
-    router.get("/doctor-list", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
+    router.get("/doctor-list", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (_req, res) => __awaiter(this, void 0, void 0, function* () {
         try {
-            const doctorListSnap = yield firebase_1.db.collection("doctor-list").get();
-            const doctorNames = doctorListSnap.docs.map((doc) => doc.data().name);
-            doctorNames.sort();
-            res.json(doctorNames);
+            const rows = yield (0, db_1.query)(`SELECT medistudio_doctor_id, name, study
+             FROM dbo.medistudio_doctors
+            WHERE obsoleto = 0 AND nascosto_agenda = 0
+            ORDER BY name`);
+            res.json(rows);
         }
         catch (err) {
-            console.error("[DOCTORS] Errore recuperando doctor-list");
-            res.status(500).json({ error: "Errore nel server" });
-        }
-    }));
-    // Aggiungere un nuovo nome alla lista dei medici disponibili
-    router.post("/doctor-list", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
-        const parsed = doctorNameSchema.safeParse(req.body);
-        if (!parsed.success) {
-            return res.status(400).json({ error: "Nome è obbligatorio" });
-        }
-        try {
-            const { name } = parsed.data;
-            const existingSnap = yield firebase_1.db
-                .collection("doctor-list")
-                .where("name", "==", name)
-                .get();
-            if (!existingSnap.empty) {
-                return res
-                    .status(400)
-                    .json({ error: "Nome già presente nella lista" });
-            }
-            yield firebase_1.db.collection("doctor-list").add({ name });
-            res.json({ message: "Nome aggiunto alla lista", name });
-        }
-        catch (err) {
-            console.error("[DOCTORS] Errore aggiungendo nome a doctor-list");
+            console.error("[DOCTORS] Errore doctor-list:", err === null || err === void 0 ? void 0 : err.message);
             res.status(500).json({ error: "Errore nel server" });
         }
     }));

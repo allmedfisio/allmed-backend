@@ -16,7 +16,7 @@ function readJwtSecret(): string {
     fatal(
       "JWT_SECRET_KEY non impostata. " +
         "Configura una secret casuale di almeno 32 caratteri " +
-        "(Render → Environment, oppure file .env in locale).",
+        "(file .env sul server della clinica, oppure variabile d'ambiente).",
     );
   }
 
@@ -50,13 +50,17 @@ function readCorsOrigins(): string[] {
 
 export const config = {
   port: Number(process.env.PORT) || 5000,
+  // Interfaccia di ascolto: 127.0.0.1 se il backend è raggiunto solo da
+  // Funnel/reverse proxy locali, 0.0.0.0 per accettare anche la LAN.
+  host: process.env.HOST || "0.0.0.0",
   jwtSecret: readJwtSecret(),
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || "12h",
   corsOrigins: readCorsOrigins(),
-  // Render (e quasi tutti i Paesi dietro proxy) richiede trust proxy
-  // per rate limiting e IP reali. Disattivabile con TRUST_PROXY=false.
-  trustProxy: process.env.TRUST_PROXY !== "false",
-  // Usato solo dai test locali: evita di aprire listener Firestore.
+  // Attivo solo dietro un reverse proxy fidato (IIS/Caddy/Nginx): senza
+  // proxy, accettare X-Forwarded-For permetterebbe di falsificare l'IP
+  // usato dal rate limit. In on-prem il default sicuro è disattivato.
+  trustProxy: process.env.TRUST_PROXY === "true",
+  // Usato solo dai test locali: evita il polling SQL.
   realtimeDisabled: process.env.REALTIME_DISABLED === "1",
 };
 

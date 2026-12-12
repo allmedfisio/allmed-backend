@@ -3,7 +3,8 @@ import { Request, Response, NextFunction } from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { z } from "zod";
-import { db, isPermissionDenied, recoverFirestoreAuth } from "../firebase";
+import { queryOne } from "../db";
+import { isUuid } from "../lib/dates";
 import { config } from "../config";
 
 const router = express.Router();
@@ -27,54 +28,12 @@ export interface JwtUser {
   exp: number;
 }
 
-// Helper: esegue una promise con timeout (protegge da query Firestore bloccate)
-function withTimeout<T>(
-  promise: Promise<T>,
-  ms: number,
-  label: string,
-): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      console.error(`[TIMEOUT] ${label} dopo ${ms}ms`);
-      reject(new Error(`Timeout dopo ${ms}ms su ${label}`));
-    }, ms);
-    promise
-      .then((val) => {
-        clearTimeout(timer);
-        resolve(val);
-      })
-      .catch((err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-  });
-}
-
-// Funzione helper: esegue la query Firestore per il login con retry automatico
-// in caso di PERMISSION_DENIED (token OAuth2 scaduto)
-async function queryAdminsByUsername(username: string) {
-  try {
-    return await withTimeout(
-      db.collection("admins").where("username", "==", username).get(),
-      15000,
-      "Firestore query admins",
-    );
-  } catch (err: any) {
-    if (isPermissionDenied(err)) {
-      console.warn("⚠️ Firestore auth scaduta, tentativo recovery...");
-      const recovered = await recoverFirestoreAuth();
-      if (recovered) {
-        console.log("🔄 Recovery riuscito, riprovo la query...");
-        return await withTimeout(
-          db.collection("admins").where("username", "==", username).get(),
-          15000,
-          "Firestore query admins (retry dopo recovery)",
-        );
-      }
-      console.error("❌ Recovery fallito");
-    }
-    throw err;
-  }
+interface AdminRow {
+  id: string;
+  username: string;
+  password_hash: string;
+  role: string;
+  avatar_url: string | null;
 }
 
 /** Verifica un JWT e restituisce il payload applicativo, oppure null. */
@@ -110,18 +69,20 @@ router.post("/login", async (req: any, res: any) => {
   const { username, password } = parsed.data;
 
   try {
-    const snapshot = await queryAdminsByUsername(username);
-    const userDoc = snapshot.empty ? null : snapshot.docs[0];
-    const user = userDoc?.data() ?? null;
+    const user = await queryOne<AdminRow>(
+      `SELECT id, username, password_hash, role, avatar_url
+         FROM dbo.admins
+        WHERE username = @username`,
+      { username },
+    );
 
     const passwordHash =
-      typeof user?.password === "string"
-        ? user.password
+      typeof user?.password_hash === "string"
+        ? user.password_hash
         : DUMMY_PASSWORD_HASH;
     const validPassword = await bcrypt.compare(password, passwordHash);
 
     if (
-      !userDoc ||
       !user ||
       !validPassword ||
       typeof user.role !== "string" ||
@@ -132,7 +93,7 @@ router.post("/login", async (req: any, res: any) => {
 
     const token = jwt.sign(
       {
-        id: userDoc.id,
+        id: user.id,
         username: user.username,
         role: user.role,
       },
@@ -143,7 +104,7 @@ router.post("/login", async (req: any, res: any) => {
     return res.json({ token });
   } catch (err: any) {
     // Nessun dettaglio interno nella risposta al client.
-    console.error("[AUTH] Errore login:", err?.code || err?.message || err);
+    console.error("[AUTH] Errore login:", err?.message || err);
     return res.status(500).json({ error: "Errore nel server" });
   }
 });
@@ -182,16 +143,33 @@ router.get(
   authenticateToken,
   async (req: any, res: any): Promise<void> => {
     try {
-      const adminId = req.user.id;
-      const userDoc = await db.collection("admins").doc(adminId).get();
-      if (!userDoc.exists) {
+      const adminId = req.user.id as string;
+      if (!isUuid(adminId)) {
         res.status(404).json({ error: "Utente non trovato" });
         return;
       }
-      const { username, avatarUrl } = userDoc.data()!;
-      res.json({ name: username, avatarUrl });
-    } catch (err) {
-      console.error("[AUTH] Errore in GET /auth/me");
+
+      const user = await queryOne<{
+        username: string;
+        avatar_url: string | null;
+      }>(
+        `SELECT username, avatar_url
+           FROM dbo.admins
+          WHERE id = @id`,
+        { id: adminId },
+      );
+
+      if (!user) {
+        res.status(404).json({ error: "Utente non trovato" });
+        return;
+      }
+
+      res.json({
+        name: user.username,
+        ...(user.avatar_url ? { avatarUrl: user.avatar_url } : {}),
+      });
+    } catch (err: any) {
+      console.error("[AUTH] Errore in GET /auth/me:", err?.message || err);
       res.status(500).json({ error: "Errore del server" });
     }
   },

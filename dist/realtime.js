@@ -1,4 +1,13 @@
 "use strict";
+var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, generator) {
+    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
+    return new (P || (P = Promise))(function (resolve, reject) {
+        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
+        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
+        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
+        step((generator = generator.apply(thisArg, _arguments || [])).next());
+    });
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.getPatientsSnapshot = getPatientsSnapshot;
 exports.getDoctorsSnapshot = getDoctorsSnapshot;
@@ -6,10 +15,27 @@ exports.canSeeLastPatient = canSeeLastPatient;
 exports.getSalaSnapshot = getSalaSnapshot;
 exports.getStudioSnapshot = getStudioSnapshot;
 exports.initRealtime = initRealtime;
-const firebase_1 = require("./firebase");
+exports.stopRealtime = stopRealtime;
+const db_1 = require("./db");
+const rows_1 = require("./lib/rows");
+/**
+ * Realtime su SQL Server.
+ *
+ * Firestore spingeva le modifiche; SQL no. Qui un polling leggero
+ * (default 2 s) confronta lo snapshot precedente e emette solo i diff,
+ * mantenendo gli stessi eventi Socket.IO del frontend:
+ *   patientsSnapshot / patientChanged / patientRemoved
+ *   doctorsSnapshot / salaSnapshot / studioSnapshot
+ *
+ * Le route scrivono direttamente su SQL; il poll successivo propaga.
+ */
 let patients = [];
 let doctors = [];
 let patientsInitialSnapshotHandled = false;
+let doctorsInitialSnapshotHandled = false;
+let pollTimer = null;
+let polling = false;
+let lastPollErrorLog = 0;
 const ACTIVE_STATUSES = ["in_attesa", "in_visita"];
 function getPatientsSnapshot() {
     return patients;
@@ -95,49 +121,112 @@ function publishDoctorsSnapshot(io) {
         socket.emit("doctorsSnapshot", getDoctorsSnapshot(canSeeLastPatient(role)));
     });
 }
-/**
- * Unico punto che legge Firestore e pubblica i dati in tempo reale.
- * Le route non emettono più eventi con dati dei pazienti: qui si decide
- * esattamente quale payload arriva a ciascuna stanza.
- */
-function initRealtime(io) {
-    const waitingQuery = firebase_1.db
-        .collection("patients")
-        .where("status", "in", [
-        "prenotato",
-        "in_attesa",
-        "in_visita",
-        "completato",
-        "in_archivio",
-    ])
-        .orderBy("assigned_number");
-    waitingQuery.onSnapshot((snapshot) => {
+function sameJson(a, b) {
+    return JSON.stringify(a) === JSON.stringify(b);
+}
+function pollDoctors(io) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const rows = yield (0, db_1.query)(`SELECT id, name, study, last_patient
+       FROM dbo.doctors
+      ORDER BY created_at ASC, id ASC`);
+        const next = rows.map(rows_1.mapDoctor);
+        const previousById = new Map(doctors.map((doctor) => [doctor.id, doctor]));
+        const nextById = new Map(next.map((doctor) => [doctor.id, doctor]));
+        let changed = !doctorsInitialSnapshotHandled;
+        for (const doctor of next) {
+            const previous = previousById.get(doctor.id);
+            if (!previous || !sameJson(previous, doctor)) {
+                changed = true;
+                break;
+            }
+        }
+        if (!changed && previousById.size !== nextById.size) {
+            changed = true;
+        }
+        doctors = next;
+        doctorsInitialSnapshotHandled = true;
+        if (changed) {
+            publishDoctorsSnapshot(io);
+            publishSalaSnapshot(io);
+            publishStudioSnapshots(io);
+        }
+    });
+}
+function pollPatients(io) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const rows = yield (0, db_1.query)(`SELECT id, assigned_number, full_name, appointment_time, appointment_end,
+            status, assigned_doctor_name, assigned_doctor_id, phone,
+            last_visit_date, tax_code, birth_date, service, study, notes,
+            sms_optout, is_provisional, is_reminder,
+            medistudio_appointment_id, medistudio_patient_id,
+            medistudio_doctor_id, medistudio_status, updated_at
+       FROM dbo.patients
+      ORDER BY assigned_number ASC, appointment_time ASC`);
+        const next = rows.map(rows_1.mapPatient);
         const isInitialSnapshot = !patientsInitialSnapshotHandled;
-        patientsInitialSnapshotHandled = true;
-        patients = snapshot.docs.map((doc) => (Object.assign({ id: doc.id }, doc.data())));
+        let changed = isInitialSnapshot;
         if (isInitialSnapshot) {
-            io.to("segreteria").emit("patientsSnapshot", patients);
+            patientsInitialSnapshotHandled = true;
+            io.to("segreteria").emit("patientsSnapshot", next);
         }
         else {
-            snapshot.docChanges().forEach((change) => {
-                if (change.type === "removed") {
-                    io.to("segreteria").emit("patientRemoved", { id: change.doc.id });
-                    return;
+            const previousById = new Map(patients.map((patient) => [patient.id, patient]));
+            for (const patient of next) {
+                const previous = previousById.get(patient.id);
+                if (!previous || !sameJson(previous, patient)) {
+                    changed = true;
+                    io.to("segreteria").emit("patientChanged", patient);
                 }
-                io.to("segreteria").emit("patientChanged", Object.assign({ id: change.doc.id }, change.doc.data()));
-            });
+            }
+            const nextIds = new Set(next.map((patient) => patient.id));
+            for (const previous of patients) {
+                if (!nextIds.has(previous.id)) {
+                    changed = true;
+                    io.to("segreteria").emit("patientRemoved", { id: previous.id });
+                }
+            }
         }
-        publishSalaSnapshot(io);
-        publishStudioSnapshots(io);
-    }, (err) => {
-        console.error("[REALTIME] Errore listener patients:", err === null || err === void 0 ? void 0 : err.message);
+        patients = next;
+        if (changed) {
+            publishSalaSnapshot(io);
+            publishStudioSnapshots(io);
+        }
     });
-    firebase_1.db.collection("doctors").onSnapshot((snapshot) => {
-        doctors = snapshot.docs.map((doc) => (Object.assign({ id: doc.id }, doc.data())));
-        publishDoctorsSnapshot(io);
-        publishSalaSnapshot(io);
-        publishStudioSnapshots(io);
-    }, (err) => {
-        console.error("[REALTIME] Errore listener doctors:", err === null || err === void 0 ? void 0 : err.message);
+}
+/**
+ * Avvia il polling. Il primo ciclo parte subito, così i client che si
+ * collegano trovano gli snapshot già popolati.
+ */
+function initRealtime(io) {
+    const intervalMs = Number(process.env.REALTIME_POLL_MS) || 2000;
+    const tick = () => __awaiter(this, void 0, void 0, function* () {
+        if (polling)
+            return;
+        polling = true;
+        try {
+            yield pollDoctors(io);
+            yield pollPatients(io);
+        }
+        catch (err) {
+            // Se SQL Server non è raggiungibile non intasiamo i log ogni 2 s.
+            const now = Date.now();
+            if (now - lastPollErrorLog > 60000) {
+                lastPollErrorLog = now;
+                console.error("[REALTIME] Errore polling:", (err === null || err === void 0 ? void 0 : err.message) || err);
+            }
+        }
+        finally {
+            polling = false;
+        }
     });
+    void tick();
+    pollTimer = setInterval(tick, intervalMs);
+    console.log(`[REALTIME] Polling SQL ogni ${intervalMs} ms`);
+}
+/** Ferma il polling (shutdown). */
+function stopRealtime() {
+    if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+    }
 }
