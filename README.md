@@ -455,16 +455,24 @@ Con un proxy fidato impostare `TRUST_PROXY=true`, così rate limit e log vedono 
 
 ### Backup
 
-Includere nei backup:
-- `AllMedDB` (backup SQL Server pianificato o maintenance plan);
-- la cartella `uploads/` (immagini dei ticket).
+Automatico, ogni giorno alle **21:00** sul PC clinica:
 
-Esempio di backup manuale:
+- **AllMedDB**: `BACKUP DATABASE` con `CHECKSUM`, scritto via SMB su
+  `\\<desk>\AllMedBackup$\db` (fuori dal disco del server SQL). SQL Server
+  Express non supporta la compressione, quindi ogni file e di ~9 MB;
+- **uploads/**: zip giornaliero nella stessa share;
+- rotazione: 30 backup giornalieri + 12 mensili per entrambi.
+
+L'attivita pianificata si chiama `AllMedBackup` (gira come `SYSTEM`) e scrive
+in `C:\AllMed\logs\backup.log`. Setup, share, verifica di ripristino e limiti:
+`deploy/clinic-windows/backup.md`.
+
+Backup manuale di emergenza (da eseguire sul server SQL):
 
 ```sql
 BACKUP DATABASE AllMedDB
-TO DISK = 'D:\Backup\AllMedDB.bak'
-WITH INIT, COMPRESSION, CHECKSUM;
+TO DISK = 'C:\Program Files\Microsoft SQL Server\MSSQL16.MEDINFORMATICA\MSSQL\Backup\AllMedDB_manuale.bak'
+WITH INIT, CHECKSUM;
 ```
 
 ### Procedura di rilascio
