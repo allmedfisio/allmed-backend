@@ -40,11 +40,11 @@ const MEDISTUDIO_CONFIG: sql.config = {
   pool: { min: 0, max: 2, idleTimeoutMillis: 60_000 },
 };
 
-const WINDOW_DAYS = Number(process.env.MEDISTUDIO_SYNC_DAYS || 7);
+const WINDOW_DAYS = Number(process.env.MEDISTUDIO_SYNC_DAYS || 365);
 const INTERVAL_MS = Number(
   process.env.MEDISTUDIO_SYNC_INTERVAL_MS || 30_000,
 );
-const DOCTORS_INTERVAL_MS = 10 * 60 * 1000;
+const DOCTORS_INTERVAL_MS = 60 * 1000;
 const LOG_RETENTION_DAYS = 7;
 const APPLY = process.argv.includes("--apply");
 const LOOP = process.argv.includes("--loop");
@@ -1011,7 +1011,7 @@ async function runOnce(): Promise<void> {
     const appointments = await readMedistudio(from, to);
     stats.read = appointments.length;
 
-    // I medici cambiano raramente: una volta ogni 10 minuti è sufficiente.
+    // I medici cambiano raramente: un riallineamento al minuto è sufficiente.
     if (!APPLY || Date.now() - lastDoctorsSyncAt >= DOCTORS_INTERVAL_MS) {
       try {
         const medici = await readMedici();
@@ -1341,7 +1341,7 @@ async function main(): Promise<void> {
   };
 
   console.log(
-    `[MEDISTUDIO] Loop ogni ${Math.round(INTERVAL_MS / 1000)} s, finestra ${WINDOW_DAYS} giorni, medici ogni 10 min.`,
+    `[MEDISTUDIO] Loop ogni ${Math.round(INTERVAL_MS / 1000)} s, finestra ${WINDOW_DAYS} giorni, medici ogni 1 min.`,
   );
   await loop();
 }

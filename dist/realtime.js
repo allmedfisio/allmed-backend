@@ -134,9 +134,13 @@ function sameJson(a, b) {
 }
 function pollDoctors(io) {
     return __awaiter(this, void 0, void 0, function* () {
-        const rows = yield (0, db_1.query)(`SELECT id, name, study, last_patient
-       FROM dbo.doctors
-      ORDER BY created_at ASC, id ASC`);
+        const rows = yield (0, db_1.query)(`SELECT d.id, d.name, d.study, d.last_patient
+       FROM dbo.doctors d
+       LEFT JOIN dbo.medistudio_doctors m
+         ON m.medistudio_doctor_id = d.medistudio_doctor_id
+      WHERE d.medistudio_doctor_id IS NULL
+         OR (m.obsoleto = 0 AND m.nascosto_agenda = 0)
+      ORDER BY d.created_at ASC, d.id ASC`);
         const next = rows.map(rows_1.mapDoctor);
         const previousById = new Map(doctors.map((doctor) => [doctor.id, doctor]));
         const nextById = new Map(next.map((doctor) => [doctor.id, doctor]));

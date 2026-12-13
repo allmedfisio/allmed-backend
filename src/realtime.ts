@@ -139,9 +139,13 @@ function sameJson(a: unknown, b: unknown): boolean {
 
 async function pollDoctors(io: Server): Promise<void> {
   const rows = await query<DoctorRow>(
-    `SELECT id, name, study, last_patient
-       FROM dbo.doctors
-      ORDER BY created_at ASC, id ASC`,
+    `SELECT d.id, d.name, d.study, d.last_patient
+       FROM dbo.doctors d
+       LEFT JOIN dbo.medistudio_doctors m
+         ON m.medistudio_doctor_id = d.medistudio_doctor_id
+      WHERE d.medistudio_doctor_id IS NULL
+         OR (m.obsoleto = 0 AND m.nascosto_agenda = 0)
+      ORDER BY d.created_at ASC, d.id ASC`,
   );
   const next = rows.map(mapDoctor);
 

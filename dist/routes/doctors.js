@@ -68,9 +68,13 @@ function setupDoctorRoutes() {
     router.get("/active-doctors", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria", "medico", "sala-attesa"), (req, res) => __awaiter(this, void 0, void 0, function* () {
         var _a, _b;
         try {
-            const rows = yield (0, db_1.query)(`SELECT id, name, study, last_patient
-             FROM dbo.doctors
-            ORDER BY created_at ASC, id ASC`);
+            const rows = yield (0, db_1.query)(`SELECT d.id, d.name, d.study, d.last_patient
+             FROM dbo.doctors d
+             LEFT JOIN dbo.medistudio_doctors m
+               ON m.medistudio_doctor_id = d.medistudio_doctor_id
+            WHERE d.medistudio_doctor_id IS NULL
+               OR (m.obsoleto = 0 AND m.nascosto_agenda = 0)
+            ORDER BY d.created_at ASC, d.id ASC`);
             const includeLastPatient = ((_a = req.user) === null || _a === void 0 ? void 0 : _a.role) === "admin" || ((_b = req.user) === null || _b === void 0 ? void 0 : _b.role) === "segreteria";
             const doctors = rows.map((row) => {
                 var _a;
@@ -156,7 +160,12 @@ function setupDoctorRoutes() {
             const medistudioDoctors = yield (0, db_1.query)(`SELECT medistudio_doctor_id, name, study
              FROM dbo.medistudio_doctors
             WHERE obsoleto = 0 AND nascosto_agenda = 0`);
-            const activeDoctors = yield (0, db_1.query)(`SELECT id, name, study, medistudio_doctor_id FROM dbo.doctors`);
+            const activeDoctors = yield (0, db_1.query)(`SELECT d.id, d.name, d.study, d.medistudio_doctor_id
+             FROM dbo.doctors d
+             LEFT JOIN dbo.medistudio_doctors m
+               ON m.medistudio_doctor_id = d.medistudio_doctor_id
+            WHERE d.medistudio_doctor_id IS NULL
+               OR (m.obsoleto = 0 AND m.nascosto_agenda = 0)`);
             const byName = new Map(activeDoctors.map((doctor) => [
                 doctor.name,
                 {
