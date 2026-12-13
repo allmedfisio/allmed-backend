@@ -177,6 +177,7 @@ Nessun valore è versionato: `.env`, `firebase-key.json` e `src/firebase-key.jso
 | `REALTIME_POLL_MS` | no | Intervallo di polling SQL per il realtime. Default `2000`. Sul PC clinica è impostato a **500 ms** per la reattività. |
 | `REALTIME_DISABLED` | no | `1` disattiva il polling: serve solo ai test locali senza database. |
 | `BACKEND_PUBLIC_URL` | **sì per tracking e immagini** | URL pubblico del backend. Serve a costruire i link `/r/...` dei messaggi WhatsApp e l'URL delle immagini del ticket. In produzione deve essere **HTTPS**. Se manca, usa `http://localhost:5000`. |
+| `PUBLIC_TRACKING_BASE_URL` | no | Base dei soli link di recensione WhatsApp (es. `https://link.allmedfisio.it`). Se vuota usa `BACKEND_PUBLIC_URL`. |
 | `UPLOADS_DIR` | no | Cartella scrivibile per le immagini del ticket. Default `dist/uploads` (o `src/uploads` in sviluppo). Utile se il servizio gira da una cartella in sola lettura. |
 | `OPENWA_API_URL` | sì per WhatsApp | Base URL delle API OpenWA, con `/api` finale (default `http://localhost:2785/api`). |
 | `OPENWA_API_KEY` | sì per WhatsApp | Header `X-API-Key` verso OpenWA. |

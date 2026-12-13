@@ -35,6 +35,10 @@ function setupWhatsappRoutes() {
     const OPENWA_KEY = process.env.OPENWA_API_KEY || "";
     const SESSION_ID = process.env.OPENWA_SESSION_ID || "";
     const BACKEND_URL = (process.env.BACKEND_PUBLIC_URL || "http://localhost:5000").replace(/\/+$/, "");
+    // Base dei link di recensione mostrati al paziente. Può essere un dominio
+    // brandizzato (es. https://link.allmedfisio.it) che inoltra a BACKEND_URL.
+    const TRACKING_URL = (process.env.PUBLIC_TRACKING_BASE_URL ||
+        BACKEND_URL).replace(/\/+$/, "");
     /* ── POST /send — invia messaggio WhatsApp ── */
     router.post("/send", (req, res) => __awaiter(this, void 0, void 0, function* () {
         const parsed = sendSchema.safeParse(req.body);
@@ -81,7 +85,7 @@ function setupWhatsappRoutes() {
                 .slice(0, 60) || "paziente";
             // 64 bit casuali: lookup praticamente senza collisioni.
             const shortHash = crypto_1.default.randomBytes(8).toString("hex");
-            const trackingLink = `${BACKEND_URL}/r/${patientSlug}/${shortHash}`;
+            const trackingLink = `${TRACKING_URL}/r/${patientSlug}/${shortHash}`;
             const message = [
                 `\u{1F44B} *Gentile ${cleanName}*,`,
                 ``,

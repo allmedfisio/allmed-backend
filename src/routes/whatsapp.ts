@@ -25,6 +25,12 @@ export function setupWhatsappRoutes(): Router {
   const BACKEND_URL = (
     process.env.BACKEND_PUBLIC_URL || "http://localhost:5000"
   ).replace(/\/+$/, "");
+  // Base dei link di recensione mostrati al paziente. Può essere un dominio
+  // brandizzato (es. https://link.allmedfisio.it) che inoltra a BACKEND_URL.
+  const TRACKING_URL = (
+    process.env.PUBLIC_TRACKING_BASE_URL ||
+    BACKEND_URL
+  ).replace(/\/+$/, "");
 
   /* ── POST /send — invia messaggio WhatsApp ── */
   router.post("/send", async (req: any, res: any) => {
@@ -81,7 +87,7 @@ export function setupWhatsappRoutes(): Router {
 
       // 64 bit casuali: lookup praticamente senza collisioni.
       const shortHash = crypto.randomBytes(8).toString("hex");
-      const trackingLink = `${BACKEND_URL}/r/${patientSlug}/${shortHash}`;
+      const trackingLink = `${TRACKING_URL}/r/${patientSlug}/${shortHash}`;
 
       const message = [
         `\u{1F44B} *Gentile ${cleanName}*,`,
