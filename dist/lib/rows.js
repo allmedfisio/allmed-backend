@@ -6,6 +6,7 @@ exports.mapTicket = mapTicket;
 exports.mapWhatsappMessage = mapWhatsappMessage;
 const dates_1 = require("./dates");
 function mapPatient(row) {
+    var _a;
     return {
         id: row.id,
         assigned_number: row.assigned_number,
@@ -27,6 +28,7 @@ function mapPatient(row) {
         is_reminder: Boolean(row.is_reminder),
         medistudio_appointment_id: row.medistudio_appointment_id,
         medistudio_status: row.medistudio_status,
+        medistudio_event: (_a = row.medistudio_event) !== null && _a !== void 0 ? _a : null,
     };
 }
 function mapDoctor(row) {

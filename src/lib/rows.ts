@@ -24,6 +24,7 @@ export interface PatientRow {
   medistudio_patient_id: number | null;
   medistudio_doctor_id: number | null;
   medistudio_status: number | null;
+  medistudio_event: "annullato" | "spostato" | null;
   updated_at?: Date;
 }
 
@@ -49,6 +50,7 @@ export interface PatientDto {
   is_reminder: boolean;
   medistudio_appointment_id: number | null;
   medistudio_status: number | null;
+  medistudio_event: "annullato" | "spostato" | null;
 }
 
 export function mapPatient(row: PatientRow): PatientDto {
@@ -73,6 +75,7 @@ export function mapPatient(row: PatientRow): PatientDto {
     is_reminder: Boolean(row.is_reminder),
     medistudio_appointment_id: row.medistudio_appointment_id,
     medistudio_status: row.medistudio_status,
+    medistudio_event: row.medistudio_event ?? null,
   };
 }
 

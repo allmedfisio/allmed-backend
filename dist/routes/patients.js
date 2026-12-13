@@ -238,7 +238,9 @@ function setupPatientRoutes() {
                 // Un solo paziente in visita per medico: il precedente viene
                 // marcato completato nello stesso commit.
                 yield (0, db_1.txQuery)(transaction, `UPDATE dbo.patients
-                SET status = 'completato', updated_at = SYSUTCDATETIME()
+                SET status = 'completato',
+                    medistudio_event = NULL,
+                    updated_at = SYSUTCDATETIME()
               WHERE assigned_doctor_id = @doctor_id
                 AND status = 'in_visita'
                 AND id <> @id`, { doctor_id: doctorId, id });
@@ -434,6 +436,7 @@ function setupPatientRoutes() {
               SET status = 'in_archivio',
                   last_visit_date = @last_visit_date,
                   assigned_doctor_name = @doctor_name,
+                  medistudio_event = NULL,
                   updated_at = SYSUTCDATETIME()
             WHERE id = @id`, {
                 id,

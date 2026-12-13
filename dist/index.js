@@ -51,6 +51,7 @@ const auth_1 = __importStar(require("./routes/auth"));
 const ticket_1 = require("./routes/ticket");
 const whatsapp_1 = require("./routes/whatsapp");
 const marketing_1 = require("./routes/marketing");
+const sync_1 = require("./routes/sync");
 const realtime_1 = require("./realtime");
 const rateLimit_1 = require("./middleware/rateLimit");
 const app = (0, express_1.default)();
@@ -91,6 +92,7 @@ app.use("/doctors", (0, doctors_1.setupDoctorRoutes)());
 app.use("/auth", auth_1.default);
 app.use("/ticket", (0, ticket_1.setupTicketRoutes)());
 app.use("/whatsapp", (0, whatsapp_1.setupWhatsappRoutes)());
+app.use("/sync", (0, sync_1.setupSyncRoutes)());
 app.use("/", (0, marketing_1.setupMarketingRoutes)()); // /r/:trackingId (pubblico) e /marketing/stats (protetto)
 app.use("/ping", (0, ping_1.setupPingRoutes)());
 // 404 JSON: nessuna pagina di errore Express con stack trace.
@@ -183,7 +185,7 @@ io.on("connection", (socket) => {
             user.role !== "medico") {
             return;
         }
-        const study = String(studyId !== null && studyId !== void 0 ? studyId : "").trim();
+        const study = (0, realtime_1.normalizeStudyKey)(studyId);
         if (!/^[A-Za-z0-9_-]{1,20}$/.test(study)) {
             return;
         }

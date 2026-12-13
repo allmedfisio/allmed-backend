@@ -54,7 +54,7 @@ resta in AllMed.
 | Upload | `multer` (in memoria, poi disco locale; max 5 MB, solo immagini) |
 | Sicurezza HTTP | `helmet`, CORS con allowlist, `express-rate-limit` |
 | Validazione | `zod` (schemi strict) + `sanitize-html` (promo ticket) |
-| CORS | allowlist di origini (`CORS_ORIGINS`, default: localhost di sviluppo) |
+| CORS | allowlist di origini (`CORS_ORIGINS`; default sviluppo + `https://app.allmedfisio.it`) |
 | Limite body | JSON 1 MB, form 100 KB |
 | Realtime | polling SQL ogni 2 s (configurabile) con diff e stessi eventi Socket.IO |
 
@@ -199,6 +199,8 @@ l'invio WhatsApp risponde `503` con l'anteprima del messaggio.
 | `npm run medistudio:sync:apply` | Applica il sync Medistudio → AllMedDB (usato dal servizio `AllMedSync`). |
 | `npm run migrate:firestore` | Migrazione Firestore → AllMedDB in **dry-run**: legge e valida, non scrive. |
 | `npm run migrate:firestore:apply` | Applica la migrazione Firestore → AllMedDB. |
+| `npm run migrate:fase0` | Migrazione Fase 0 (stato `annullato`, `medistudio_event`, contatori sync) in **dry-run**. |
+| `npm run migrate:fase0:apply` | Applica la migrazione Fase 0. Idempotente. |
 
 > **`dist/` è versionato di proposito.** Il deploy on-prem si appoggia ai file compilati
 > presenti nel repository. Se modifichi `src/` e non ricompili, il server esegue il codice
@@ -232,6 +234,13 @@ l'header `Authorization: Bearer <token>`; tra parentesi i ruoli ammessi.
 | `DELETE` | `/patients/:id` | admin, segreteria | Elimina il paziente. La rimozione viene propagata dal polling realtime con `patientRemoved`. |
 
 > La vecchia `DELETE /patients` (svuotamento completo) è stata rimossa: risponde `404`.
+
+### Sync Medistudio
+
+| Metodo | Percorso | Ruoli | Descrizione |
+|---|---|---|---|
+| `GET` | `/sync/status` | admin, segreteria | Ultimo giro di sync: `stale`, `ageSeconds`, `pendingEvents`, conteggi e `lastRun`. `stale` è vero oltre 2 minuti. |
+| `POST` | `/sync/patients/:id/ack` | admin, segreteria | Presa visione di un badge `medistudio_event`: azzera solo il badge, senza toccare stato, numero o orario. |
 
 ### Medici
 
@@ -360,7 +369,7 @@ socket.on("patientChanged", (patch) => console.log(patch));
 | `dbo.admins` | `username`, `password_hash` (bcrypt), `role`, `avatar_url` |
 | `dbo.doctors` | `name`, `study`, `last_patient`, `medistudio_doctor_id` |
 | `dbo.medistudio_doctors` | `medistudio_doctor_id`, `name`, `study`, `obsoleto`, `nascosto_agenda` - medici sincronizzati da Medistudio |
-| `dbo.patients` | `full_name`, `assigned_number`, `appointment_time`, `status`, `assigned_doctor_name`, `assigned_doctor_id`, `phone`, `last_visit_date`, dati Medistudio |
+| `dbo.patients` | `full_name`, `assigned_number`, `appointment_time`, `status`, `assigned_doctor_name`, `assigned_doctor_id`, `phone`, `last_visit_date`, dati Medistudio (`medistudio_event` incluso) |
 | `dbo.ticket_templates` | template del ticket stampato (riga unica `id = 1`) |
 | `dbo.whatsapp_messages` | `patient_id`, `patient_name`, `phone`, `chat_id`, `short_hash`, `patient_slug`, `sent_at`, `message_id`, `clicked_at`, `landing_link` |
 | `dbo.sync_log` | esito di ogni sync agenda Medistudio |
@@ -401,11 +410,15 @@ HelpWire) ed è esposto da `tailscale funnel --bg --https=10000 5050` →
 Render ora serve solo il redirect dei vecchi link `/r/...`
 (`render-redirect/`); il backend operativo è quello on-prem.
 
-Il sync Medistudio gira come servizio **`AllMedSync`** (NSSM, loop ogni 5 min,
+Il sync Medistudio gira come servizio **`AllMedSync`** (NSSM, loop ogni 30 s,
 `dist\medistudio-sync.js --apply --loop`), log in
 `C:\AllMed\logs\medistudio-sync.log`; legge `stMedicoDB` con `stmedico_ro` e
 scrive solo su AllMedDB. I pazienti importati sono `prenotato` senza numero:
-il numero di coda viene assegnato all'arrivo.
+il numero di coda viene assegnato all'arrivo. Una disdetta di un `prenotato`
+lo porta ad `annullato`; per `in_attesa`/`in_visita` il sync non cambia stato
+né numero e imposta `medistudio_event` (`annullato`/`spostato`), da gestire in
+segreteria. Il change detection evita update inutili; `sync_log` è conservato
+7 giorni.
 
 ### Servizio Node
 

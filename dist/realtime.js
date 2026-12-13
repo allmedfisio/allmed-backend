@@ -13,6 +13,7 @@ exports.getPatientsSnapshot = getPatientsSnapshot;
 exports.getDoctorsSnapshot = getDoctorsSnapshot;
 exports.canSeeLastPatient = canSeeLastPatient;
 exports.getSalaSnapshot = getSalaSnapshot;
+exports.normalizeStudyKey = normalizeStudyKey;
 exports.getStudioSnapshot = getStudioSnapshot;
 exports.initRealtime = initRealtime;
 exports.stopRealtime = stopRealtime;
@@ -78,10 +79,17 @@ function getSalaSnapshot() {
         });
     });
 }
+/** "Studio 3" -> "3": chiave stabile per le stanze Socket.IO. */
+function normalizeStudyKey(value) {
+    return String(value !== null && value !== void 0 ? value : "")
+        .replace(/^Studio\s*/i, "")
+        .trim();
+}
 /** Payload di uno studio: solo i pazienti attivi dei medici di quello studio. */
 function getStudioSnapshot(study) {
+    const key = normalizeStudyKey(study);
     const doctorIds = new Set(doctors
-        .filter((doctor) => String(doctor.study) === study)
+        .filter((doctor) => normalizeStudyKey(doctor.study) === key)
         .map((doctor) => doctor.id));
     return patients
         .filter((patient) => patient.assigned_doctor_id &&
@@ -100,7 +108,7 @@ function getStudioSnapshot(study) {
     });
 }
 function publishStudioSnapshots(io) {
-    const studies = new Set(doctors.map((doctor) => String(doctor.study)));
+    const studies = new Set(doctors.map((doctor) => normalizeStudyKey(doctor.study)));
     studies.forEach((study) => {
         if (!study)
             return;
@@ -159,7 +167,8 @@ function pollPatients(io) {
             last_visit_date, tax_code, birth_date, service, study, notes,
             sms_optout, is_provisional, is_reminder,
             medistudio_appointment_id, medistudio_patient_id,
-            medistudio_doctor_id, medistudio_status, updated_at
+            medistudio_doctor_id, medistudio_status, medistudio_event,
+            updated_at
        FROM dbo.patients
       ORDER BY assigned_number ASC, appointment_time ASC`);
         const next = rows.map(rows_1.mapPatient);

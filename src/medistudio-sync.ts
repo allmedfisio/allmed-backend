@@ -7,12 +7,20 @@ import { todayInRome } from "./lib/dates";
  * Sync agenda Medistudio -> dbo.patients.
  *
  * - Legge stMedicoDB in sola lettura (stmedico_ro).
- * - Finestra: oggi -> +MEDISTUDIO_SYNC_DAYS giorni (default 7).
+ * - Finestra: oggi -> +MEDISTUDIO_SYNC_DAYS giorni (default 7), ricalcolata
+ *   a ogni giro (non congelata all'avvio del servizio).
  * - Chiave: Appointments.UniqueID -> patients.medistudio_appointment_id.
- * - Crea solo pazienti `prenotato`; non tocca mai lo stato operativo.
+ * - Crea solo pazienti `prenotato`; non tocca mai lo stato operativo se non
+ *   per annullare un appuntamento disdetto in Medistudio.
  * - Numero di coda: NON assegnato qui; lo assegna l'arrivo.
  * - Riconciliazione iniziale: CF+orario oppure nome normalizzato+orario.
- * - sync_seen: un appuntamento già visto e poi cancellato non viene reimportato.
+ * - sync_seen: un appuntamento già visto e poi cancellato non viene
+ *   reimportato; se ricompare attivo, il paziente viene riattivato.
+ * - Stati sincronizzati: tutti tranne 2 (disdetto). NULL e -1 sono blocchi
+ *   studio/turni senza paziente e restano fuori.
+ * - Gli appuntamenti già in coda (in_attesa/in_visita) non cambiano stato o
+ *   numero in silenzio: uno spostamento o una disdetta imposta
+ *   medistudio_event ('spostato' | 'annullato') e decide la segreteria.
  *
  * Uso:
  *   node dist/medistudio-sync.js            # dry-run
@@ -20,7 +28,7 @@ import { todayInRome } from "./lib/dates";
  *   node dist/medistudio-sync.js --apply --loop
  */
 
-const MEDISTUDIO = {
+const MEDISTUDIO_CONFIG: sql.config = {
   server: process.env.MEDISTUDIO_SERVER || "100.86.232.104",
   port: Number(process.env.MEDISTUDIO_PORT || 50484),
   database: process.env.MEDISTUDIO_DB || "stMedicoDB",
@@ -29,23 +37,32 @@ const MEDISTUDIO = {
   options: { encrypt: false, trustServerCertificate: true },
   connectionTimeout: 15000,
   requestTimeout: 60000,
+  pool: { min: 0, max: 2, idleTimeoutMillis: 60_000 },
 };
 
 const WINDOW_DAYS = Number(process.env.MEDISTUDIO_SYNC_DAYS || 7);
 const INTERVAL_MS = Number(
-  process.env.MEDISTUDIO_SYNC_INTERVAL_MS || 5 * 60 * 1000,
+  process.env.MEDISTUDIO_SYNC_INTERVAL_MS || 30_000,
 );
+const DOCTORS_INTERVAL_MS = 10 * 60 * 1000;
+const LOG_RETENTION_DAYS = 7;
 const APPLY = process.argv.includes("--apply");
 const LOOP = process.argv.includes("--loop");
+
+/** Stati presenti in Medistudio (4 e 11 non compaiono oggi). */
+const KNOWN_STATUSES = new Set([-1, 0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 12]);
+const warnedStatuses = new Set<number>();
+
+let lastDoctorsSyncAt = 0;
+let lastSeenTouchAt = 0;
+let lastLogCleanupAt = 0;
+let lastSummaryLogAt = 0;
 
 function addDays(isoDate: string, days: number): string {
   const d = new Date(`${isoDate}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + days);
   return d.toISOString().slice(0, 10);
 }
-
-const FROM = todayInRome();
-const TO = addDays(FROM, WINDOW_DAYS);
 
 /* ── Helper (derivati dal POC) ─────────────────────────────── */
 
@@ -104,20 +121,64 @@ function wallDate(value: unknown): string | null {
   }
 }
 
-function normalizeName(value: string | null | undefined): string {
-  if (!value) return "";
-  return value
-    .replace(/\s*\(\d{2}\/\d{2}\/\d{4}\)\s*$/, "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
+function isNullish(value: unknown): boolean {
+  return value === null || value === undefined;
 }
 
-function normalizeCf(value: string | null | undefined): string {
-  if (!value) return "";
-  return value.replace(/\s+/g, "").toUpperCase();
+function sameText(a: unknown, b: unknown): boolean {
+  const left = isNullish(a) ? "" : String(a).trim();
+  const right = isNullish(b) ? "" : String(b).trim();
+  return left === right;
+}
+
+function nullableTextChanged(mapped: string | null, current: unknown): boolean {
+  // Le UPDATE usano COALESCE: un valore Medistudio nullo non sovrascrive
+  // quello già presente in AllMed.
+  return mapped !== null && !sameText(mapped, current);
+}
+
+function sameBool(a: unknown, b: number): boolean {
+  return Boolean(a) === Boolean(b);
+}
+
+/* ── Pool Medistudio persistente ───────────────────────────── */
+
+let medistudioPoolPromise: Promise<sql.ConnectionPool> | null = null;
+
+function getMedistudioPool(): Promise<sql.ConnectionPool> {
+  if (!MEDISTUDIO_CONFIG.password) {
+    throw new Error("MEDISTUDIO_PASSWORD mancante nel .env");
+  }
+
+  if (!medistudioPoolPromise) {
+    const pool = new sql.ConnectionPool(MEDISTUDIO_CONFIG);
+    medistudioPoolPromise = pool
+      .connect()
+      .then((connected) => {
+        connected.on("error", (err) => {
+          console.error("[MEDISTUDIO] Errore del pool:", err.message);
+        });
+        return connected;
+      })
+      .catch((err) => {
+        medistudioPoolPromise = null;
+        throw err;
+      });
+  }
+
+  return medistudioPoolPromise;
+}
+
+async function closeMedistudioPool(): Promise<void> {
+  if (!medistudioPoolPromise) return;
+  const current = medistudioPoolPromise;
+  medistudioPoolPromise = null;
+  try {
+    const pool = await current;
+    await pool.close();
+  } catch {
+    // Pool già chiuso o connessione caduta: niente da fare.
+  }
 }
 
 /* ── Query Medistudio ──────────────────────────────────────── */
@@ -133,6 +194,8 @@ SELECT
     a.idPrestazione,
     a.studioUtilizzato,
     a.noteSegreteria,
+    a.cellulare        AS appuntamentoCellulare,
+    a.CellulareNorm    AS appuntamentoCellulareNorm,
     p.cognome,
     p.nome,
     p.codfiscale,
@@ -153,24 +216,60 @@ LEFT JOIN dbo.medici m          ON m.id = a.ResourceID
 LEFT JOIN dbo.T_tariffario t    ON t.id = a.idPrestazione
 WHERE a.StartDate >= CONVERT(datetime, @from)
   AND a.StartDate <  DATEADD(day, 1, CONVERT(datetime, @to))
+  AND a.Status IS NOT NULL
+  AND a.Status NOT IN (-1, 2)
 ORDER BY a.StartDate, a.UniqueID;
 `;
 
-async function readMedistudio(): Promise<any[]> {
-  if (!MEDISTUDIO.password) {
-    throw new Error("MEDISTUDIO_PASSWORD mancante nel .env");
-  }
-  const pool = new sql.ConnectionPool(MEDISTUDIO);
-  await pool.connect();
-  try {
+async function readMedistudio(from: string, to: string): Promise<any[]> {
+  const pool = await getMedistudioPool();
+  const request = pool.request();
+  request.input("from", sql.VarChar(10), from);
+  request.input("to", sql.VarChar(10), to);
+  const result = await request.query(QUERY);
+  return result.recordset as any[];
+}
+
+interface MedistudioAppointmentLite {
+  UniqueID: number;
+  Status: number | null;
+  StartDate: Date | null;
+  EndDate: Date | null;
+}
+
+/**
+ * Rilegge un piccolo insieme di appuntamenti per ID, senza il filtro della
+ * finestra: serve a riconoscere spostamenti oltre la finestra e disdette
+ * (Status 2) o sparizioni (cestino) di pazienti già in coda.
+ */
+async function readAppointmentsByIds(
+  ids: number[],
+): Promise<Map<number, MedistudioAppointmentLite>> {
+  const result = new Map<number, MedistudioAppointmentLite>();
+  if (ids.length === 0) return result;
+
+  const pool = await getMedistudioPool();
+
+  for (let offset = 0; offset < ids.length; offset += 500) {
+    const chunk = ids.slice(offset, offset + 500);
     const request = pool.request();
-    request.input("from", sql.VarChar(10), FROM);
-    request.input("to", sql.VarChar(10), TO);
-    const result = await request.query(QUERY);
-    return result.recordset as any[];
-  } finally {
-    await pool.close().catch(() => {});
+    const placeholders = chunk.map((id, index) => {
+      request.input(`id${index}`, sql.Int, id);
+      return `@id${index}`;
+    });
+
+    const rows = await request.query<MedistudioAppointmentLite>(
+      `SELECT UniqueID, Status, StartDate, EndDate
+         FROM dbo.Appointments
+        WHERE UniqueID IN (${placeholders.join(", ")})`,
+    );
+
+    for (const row of rows.recordset) {
+      result.set(Number(row.UniqueID), row);
+    }
   }
+
+  return result;
 }
 
 /* ── Medici da Medistudio ──────────────────────────────────── */
@@ -186,22 +285,14 @@ interface MedicoRow {
 }
 
 async function readMedici(): Promise<MedicoRow[]> {
-  if (!MEDISTUDIO.password) {
-    throw new Error("MEDISTUDIO_PASSWORD mancante nel .env");
-  }
-  const pool = new sql.ConnectionPool(MEDISTUDIO);
-  await pool.connect();
-  try {
-    const result = await pool.request().query(`
-      SELECT id, titolo, cognome, nome, studioUtilizzato,
-             obsoleto, NascostoAgenda
-        FROM dbo.medici
-       ORDER BY cognome, nome
-    `);
-    return result.recordset as MedicoRow[];
-  } finally {
-    await pool.close().catch(() => {});
-  }
+  const pool = await getMedistudioPool();
+  const result = await pool.request().query(`
+    SELECT id, titolo, cognome, nome, studioUtilizzato,
+           obsoleto, NascostoAgenda
+      FROM dbo.medici
+     ORDER BY cognome, nome
+  `);
+  return result.recordset as MedicoRow[];
 }
 
 interface MedicoSyncRow {
@@ -320,9 +411,11 @@ function toAllMed(
     appointment_end: wallClock(row.EndDate),
     status: "prenotato",
     assigned_doctor_name: doctorName || null,
-    phone: provisional
-      ? null
-      : clean(row.CellulareNorm) || clean(row.cellulare),
+    phone:
+      clean(row.CellulareNorm) ||
+      clean(row.cellulare) ||
+      clean(row.appuntamentoCellulareNorm) ||
+      clean(row.appuntamentoCellulare),
     tax_code: provisional ? null : clean(row.codfiscale),
     birth_date: provisional ? null : wallDate(row.nascitaData),
     service: clean(row.prestazione),
@@ -332,7 +425,7 @@ function toAllMed(
     is_provisional: provisional ? 1 : 0,
     is_reminder: reminder ? 1 : 0,
     medistudio_appointment_id: row.UniqueID,
-    medistudio_patient_id: provisional ? null : row.idPaziente ?? null,
+    medistudio_patient_id: provisional ? null : (row.idPaziente ?? null),
     medistudio_doctor_id: row.medicoId ?? null,
     medistudio_status: row.Status ?? null,
   };
@@ -388,6 +481,22 @@ async function mapDoctor(
 }
 
 /* ── Pazienti ──────────────────────────────────────────────── */
+
+function normalizeName(value: string | null | undefined): string {
+  if (!value) return "";
+  return value
+    .replace(/\s*\(\d{2}\/\d{2}\/\d{4}\)\s*$/, "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function normalizeCf(value: string | null | undefined): string {
+  if (!value) return "";
+  return value.replace(/\s+/g, "").toUpperCase();
+}
 
 function findExisting(patients: any[], mapped: MappedPatient): any | null {
   const time = mapped.appointment_time;
@@ -449,6 +558,7 @@ UPDATE dbo.patients SET
   medistudio_patient_id = @medistudio_patient_id,
   medistudio_doctor_id = @medistudio_doctor_id,
   medistudio_status = @medistudio_status,
+  medistudio_event = NULL,
   updated_at = SYSUTCDATETIME()
 WHERE id = @id`;
 
@@ -462,16 +572,86 @@ UPDATE dbo.patients SET
   medistudio_patient_id = @medistudio_patient_id,
   medistudio_doctor_id = @medistudio_doctor_id,
   medistudio_status = @medistudio_status,
+  medistudio_event =
+    CASE WHEN medistudio_event = 'annullato' THEN NULL ELSE medistudio_event END,
   updated_at = SYSUTCDATETIME()
 WHERE id = @id`;
 
-const UPDATE_MEDISTUDIO_ONLY = `
+const REACTIVATE_PATIENT = `
 UPDATE dbo.patients SET
+  status = 'prenotato',
+  full_name = @full_name,
+  appointment_time = @appointment_time,
+  appointment_end = @appointment_end,
+  assigned_doctor_name = @assigned_doctor_name,
+  phone = COALESCE(@phone, phone),
+  tax_code = COALESCE(@tax_code, tax_code),
+  birth_date = COALESCE(@birth_date, birth_date),
+  service = COALESCE(@service, service),
+  study = COALESCE(@study, study),
+  notes = COALESCE(@notes, notes),
+  sms_optout = @sms_optout,
+  is_provisional = @is_provisional,
+  is_reminder = @is_reminder,
   medistudio_appointment_id = @medistudio_appointment_id,
   medistudio_patient_id = @medistudio_patient_id,
   medistudio_doctor_id = @medistudio_doctor_id,
-  medistudio_status = @medistudio_status
+  medistudio_status = @medistudio_status,
+  medistudio_event = NULL,
+  updated_at = SYSUTCDATETIME()
+OUTPUT INSERTED.id
+WHERE id = @id AND status = 'annullato'`;
+
+const RESCHEDULE_PRENOTATO = `
+UPDATE dbo.patients SET
+  appointment_time = @appointment_time,
+  appointment_end = @appointment_end,
+  medistudio_status = @medistudio_status,
+  medistudio_event = NULL,
+  updated_at = SYSUTCDATETIME()
+OUTPUT INSERTED.id
 WHERE id = @id`;
+
+const MOVE_QUEUE_PATIENT = `
+UPDATE dbo.patients SET
+  appointment_time = @appointment_time,
+  appointment_end = @appointment_end,
+  medistudio_status = @medistudio_status,
+  medistudio_event = 'spostato',
+  updated_at = SYSUTCDATETIME()
+OUTPUT INSERTED.id
+WHERE id = @id
+  AND (appointment_time <> @appointment_time
+       OR medistudio_event IS NULL
+       OR medistudio_event <> 'spostato'
+       OR medistudio_status IS NULL
+       OR medistudio_status <> @medistudio_status)`;
+
+const CANCEL_QUEUE_PATIENT = `
+UPDATE dbo.patients SET
+  medistudio_status = 2,
+  medistudio_event = 'annullato',
+  updated_at = SYSUTCDATETIME()
+OUTPUT INSERTED.id
+WHERE id = @id
+  AND (medistudio_status IS NULL OR medistudio_status <> 2)`;
+
+const CANCEL_PRENOTATO = `
+UPDATE dbo.patients SET
+  status = 'annullato',
+  medistudio_status = 2,
+  medistudio_event = 'annullato',
+  updated_at = SYSUTCDATETIME()
+OUTPUT INSERTED.id
+WHERE id = @id AND status <> 'annullato'`;
+
+const UPDATE_QUEUE_STATUS = `
+UPDATE dbo.patients SET
+  medistudio_status = @medistudio_status,
+  updated_at = SYSUTCDATETIME()
+OUTPUT INSERTED.id
+WHERE id = @id
+  AND (medistudio_status IS NULL OR medistudio_status <> @medistudio_status)`;
 
 function params(mapped: MappedPatient, id?: string): Record<string, unknown> {
   const values: Record<string, unknown> = {
@@ -497,19 +677,64 @@ function params(mapped: MappedPatient, id?: string): Record<string, unknown> {
   return values;
 }
 
-async function updatePatient(
-  transaction: sql.Transaction,
+/** Campi che il sync `prenotato` riscrive davvero. */
+function patientNeedsPrenotatoUpdate(
   patient: any,
   mapped: MappedPatient,
-): Promise<"updated" | "skipped"> {
-  if (patient.status === "completato" || patient.status === "in_archivio") {
-    await txQuery(transaction, UPDATE_MEDISTUDIO_ONLY, params(mapped, patient.id));
-    return "skipped";
-  }
-  const sqlText =
-    patient.status === "prenotato" ? UPDATE_PRENOTATO : UPDATE_ANAG;
-  await txQuery(transaction, sqlText, params(mapped, patient.id));
-  return "updated";
+): boolean {
+  return (
+    !sameText(patient.full_name, mapped.full_name) ||
+    wallClock(patient.appointment_time) !== mapped.appointment_time ||
+    wallClock(patient.appointment_end) !== mapped.appointment_end ||
+    !sameText(patient.assigned_doctor_name, mapped.assigned_doctor_name) ||
+    nullableTextChanged(mapped.phone, patient.phone) ||
+    nullableTextChanged(mapped.tax_code, patient.tax_code) ||
+    (mapped.birth_date !== null &&
+      wallDate(patient.birth_date) !== mapped.birth_date) ||
+    nullableTextChanged(mapped.service, patient.service) ||
+    nullableTextChanged(mapped.study, patient.study) ||
+    nullableTextChanged(mapped.notes, patient.notes) ||
+    !sameBool(patient.sms_optout, mapped.sms_optout) ||
+    !sameBool(patient.is_provisional, mapped.is_provisional) ||
+    !sameBool(patient.is_reminder, mapped.is_reminder) ||
+    patient.medistudio_patient_id !== mapped.medistudio_patient_id ||
+    patient.medistudio_doctor_id !== mapped.medistudio_doctor_id ||
+    patient.medistudio_status !== mapped.medistudio_status
+  );
+}
+
+/** Campi Medistudio-only, usati per completati e archiviati. */
+function medistudioFieldsChanged(
+  patient: any,
+  mapped: MappedPatient,
+): boolean {
+  return (
+    patient.medistudio_patient_id !== mapped.medistudio_patient_id ||
+    patient.medistudio_doctor_id !== mapped.medistudio_doctor_id ||
+    patient.medistudio_status !== mapped.medistudio_status
+  );
+}
+
+/** Anagrafica aggiornata dal sync per chi è già in coda. */
+function anagFieldsChanged(patient: any, mapped: MappedPatient): boolean {
+  return (
+    nullableTextChanged(mapped.phone, patient.phone) ||
+    nullableTextChanged(mapped.tax_code, patient.tax_code) ||
+    (mapped.birth_date !== null &&
+      wallDate(patient.birth_date) !== mapped.birth_date) ||
+    !sameBool(patient.sms_optout, mapped.sms_optout) ||
+    medistudioFieldsChanged(patient, mapped) ||
+    patient.medistudio_event === "annullato"
+  );
+}
+
+interface Stats {
+  read: number;
+  created: number;
+  updated: number;
+  cancelled: number;
+  moved: number;
+  skipped: number;
 }
 
 async function insertSyncSeen(
@@ -525,30 +750,220 @@ async function insertSyncSeen(
   );
 }
 
-async function touchSyncSeen(
-  transaction: sql.Transaction,
-  appointmentId: number,
+/**
+ * Marca un appuntamento come disdetto. Per un `prenotato` lo toglie dalla
+ * coda; per chi è già `in_attesa`/`in_visita` lascia stato e numero e mette
+ * il badge, così decide la segreteria.
+ */
+async function cancelPatient(patient: any): Promise<boolean> {
+  if (patient.status === "annullato") return false;
+
+  if (patient.status === "prenotato") {
+    if (!APPLY) {
+      console.log(`[DRY] annulla ${patient.full_name}`);
+      return true;
+    }
+    const rows = await query<{ id: string }>(CANCEL_PRENOTATO, {
+      id: patient.id,
+    });
+    return rows.length > 0;
+  }
+
+  if (patient.status === "in_attesa" || patient.status === "in_visita") {
+    if (!APPLY) {
+      console.log(`[DRY] segnala annullato in coda: ${patient.full_name}`);
+      return true;
+    }
+    const rows = await query<{ id: string }>(CANCEL_QUEUE_PATIENT, {
+      id: patient.id,
+    });
+    return rows.length > 0;
+  }
+
+  return false;
+}
+
+/**
+ * Applica uno spostamento. Per un `prenotato` aggiorna l'orario; per chi è
+ * già in coda aggiorna l'orario ma non stato/numero e mette il badge.
+ */
+async function movePatient(
+  patient: any,
+  newTime: string,
+  newEnd: string | null,
+  newStatus: number | null,
+): Promise<"updated" | "moved" | "none"> {
+  if (patient.status === "prenotato") {
+    if (!APPLY) {
+      console.log(`[DRY] sposta ${patient.full_name} -> ${newTime}`);
+      return "updated";
+    }
+    const rows = await query<{ id: string }>(RESCHEDULE_PRENOTATO, {
+      id: patient.id,
+      appointment_time: newTime,
+      appointment_end: newEnd,
+      medistudio_status: newStatus,
+    });
+    return rows.length ? "updated" : "none";
+  }
+
+  if (patient.status === "in_attesa" || patient.status === "in_visita") {
+    if (!APPLY) {
+      console.log(
+        `[DRY] segnala spostato in coda: ${patient.full_name} -> ${newTime}`,
+      );
+      return "moved";
+    }
+    const rows = await query<{ id: string }>(MOVE_QUEUE_PATIENT, {
+      id: patient.id,
+      appointment_time: newTime,
+      appointment_end: newEnd,
+      medistudio_status: newStatus,
+    });
+    return rows.length ? "moved" : "none";
+  }
+
+  return "none";
+}
+
+/** Allinea solo il badge di stato per un appuntamento fuori finestra. */
+async function updateQueueStatus(
+  patient: any,
+  newStatus: number | null,
+): Promise<boolean> {
+  if (!APPLY) {
+    console.log(
+      `[DRY] aggiorna stato ${patient.full_name}: ${patient.medistudio_status} -> ${newStatus}`,
+    );
+    return true;
+  }
+  const rows = await query<{ id: string }>(UPDATE_QUEUE_STATUS, {
+    id: patient.id,
+    medistudio_status: newStatus,
+  });
+  return rows.length > 0;
+}
+
+/**
+ * Controlla i pazienti operativi che non compaiono nella finestra: possono
+ * essere stati spostati fuori finestra, disdetti (Status 2) o cancellati
+ * (spariti da Appointments, quindi nel cestino).
+ */
+async function reconcileOpenPatients(
+  windowIds: Set<number>,
+  stats: Stats,
 ): Promise<void> {
-  await txQuery(
-    transaction,
+  const open = await query<any>(
+    `SELECT id, full_name, status, appointment_time, appointment_end,
+            medistudio_appointment_id, medistudio_status
+       FROM dbo.patients
+      WHERE medistudio_appointment_id IS NOT NULL
+        AND status IN ('prenotato', 'in_attesa', 'in_visita')`,
+  );
+
+  const missing = open.filter(
+    (patient) => !windowIds.has(Number(patient.medistudio_appointment_id)),
+  );
+  if (missing.length === 0) return;
+
+  const appointments = await readAppointmentsByIds(
+    missing.map((patient) => Number(patient.medistudio_appointment_id)),
+  );
+
+  for (const patient of missing) {
+    const appointmentId = Number(patient.medistudio_appointment_id);
+    const found = appointments.get(appointmentId);
+
+    // Sparito da Appointments o passato a Status 2: disdetto.
+    if (
+      !found ||
+      found.Status === null ||
+      found.Status === 2 ||
+      found.Status === -1
+    ) {
+      if (await cancelPatient(patient)) {
+        stats.cancelled += 1;
+      }
+      continue;
+    }
+
+    if (!KNOWN_STATUSES.has(found.Status) && !warnedStatuses.has(found.Status)) {
+      warnedStatuses.add(found.Status);
+      console.warn(
+        `[MEDISTUDIO] Stato sconosciuto ${found.Status} sull'appuntamento ${appointmentId}: importato come prenotato.`,
+      );
+    }
+
+    const newTime = wallClock(found.StartDate);
+    if (newTime && wallClock(patient.appointment_time) !== newTime) {
+      const outcome = await movePatient(
+        patient,
+        newTime,
+        wallClock(found.EndDate),
+        found.Status,
+      );
+      if (outcome === "updated") stats.updated += 1;
+      else if (outcome === "moved") stats.moved += 1;
+      continue;
+    }
+
+    // Stesso orario ma badge diverso (es. 1 -> 8): allinea lo stato.
+    if (patient.medistudio_status !== found.Status) {
+      if (await updateQueueStatus(patient, found.Status)) {
+        stats.updated += 1;
+      }
+    }
+  }
+}
+
+/** Aggiorna una volta l'ora `sync_seen.last_synced_at` in un colpo solo. */
+async function touchStaleSeen(): Promise<void> {
+  if (!APPLY) return;
+  if (Date.now() - lastSeenTouchAt < 60 * 60 * 1000) return;
+  lastSeenTouchAt = Date.now();
+  await query(
     `UPDATE dbo.sync_seen
         SET last_synced_at = SYSUTCDATETIME()
-      WHERE medistudio_appointment_id = @appointment_id`,
-    { appointment_id: appointmentId },
+      WHERE last_synced_at < DATEADD(hour, -1, SYSUTCDATETIME())`,
   );
+}
+
+/** Retention di sync_log: 7 giorni. */
+async function cleanupLogs(): Promise<void> {
+  if (!APPLY) return;
+  if (Date.now() - lastLogCleanupAt < 60 * 60 * 1000) return;
+  lastLogCleanupAt = Date.now();
+  try {
+    const deleted = await query<{ id: number }>(
+      `DELETE FROM dbo.sync_log
+       OUTPUT DELETED.id
+        WHERE started_at < DATEADD(day, -${LOG_RETENTION_DAYS}, SYSUTCDATETIME())`,
+    );
+    if (deleted.length) {
+      console.log(
+        `[MEDISTUDIO] sync_log: eliminate ${deleted.length} righe oltre ${LOG_RETENTION_DAYS} giorni.`,
+      );
+    }
+  } catch (err: any) {
+    console.error(
+      `[MEDISTUDIO] Pulizia sync_log fallita: ${err?.message || err}`,
+    );
+  }
 }
 
 /* ── Run ───────────────────────────────────────────────────── */
 
-interface Stats {
-  read: number;
-  created: number;
-  updated: number;
-  skipped: number;
-}
-
 async function runOnce(): Promise<void> {
-  const stats: Stats = { read: 0, created: 0, updated: 0, skipped: 0 };
+  const from = todayInRome();
+  const to = addDays(from, WINDOW_DAYS);
+  const stats: Stats = {
+    read: 0,
+    created: 0,
+    updated: 0,
+    cancelled: 0,
+    moved: 0,
+    skipped: 0,
+  };
   let logId: number | null = null;
 
   const finishLog = async (status: "ok" | "error", error?: unknown) => {
@@ -565,6 +980,8 @@ async function runOnce(): Promise<void> {
               patients_created = @created,
               patients_updated = @updated,
               patients_skipped = @skipped,
+              patients_cancelled = @cancelled,
+              patients_moved = @moved,
               error_message = @error
         WHERE id = @id`,
       {
@@ -574,6 +991,8 @@ async function runOnce(): Promise<void> {
         created: stats.created,
         updated: stats.updated,
         skipped: stats.skipped,
+        cancelled: stats.cancelled,
+        moved: stats.moved,
         error: message,
       },
     ).catch(() => {});
@@ -589,11 +1008,22 @@ async function runOnce(): Promise<void> {
       logId = rows[0].id;
     }
 
-    const appointments = await readMedistudio();
+    const appointments = await readMedistudio(from, to);
     stats.read = appointments.length;
 
-    const medici = await readMedici();
-    await syncMedici(medici);
+    // I medici cambiano raramente: una volta ogni 10 minuti è sufficiente.
+    if (!APPLY || Date.now() - lastDoctorsSyncAt >= DOCTORS_INTERVAL_MS) {
+      try {
+        const medici = await readMedici();
+        await syncMedici(medici);
+        if (APPLY) lastDoctorsSyncAt = Date.now();
+      } catch (err: any) {
+        // Non bloccare il sync appuntamenti per un problema sui medici.
+        console.error(
+          `[MEDISTUDIO] Sync medici fallita: ${err?.message || err}`,
+        );
+      }
+    }
 
     const doctors = await loadDoctors();
     const patients = await query<any>(`SELECT * FROM dbo.patients`);
@@ -611,12 +1041,29 @@ async function runOnce(): Promise<void> {
       seenRows.map((s) => [s.medistudio_appointment_id, s.patient_id]),
     );
 
+    const windowIds = new Set<number>();
+
     for (const row of appointments) {
-      const hasPatient = row.idPaziente !== null && row.idPaziente !== undefined;
+      const appointmentId = Number(row.UniqueID);
+      if (!Number.isFinite(appointmentId)) {
+        stats.skipped += 1;
+        continue;
+      }
+      windowIds.add(appointmentId);
+
+      if (!KNOWN_STATUSES.has(row.Status) && !warnedStatuses.has(row.Status)) {
+        warnedStatuses.add(row.Status);
+        console.warn(
+          `[MEDISTUDIO] Stato sconosciuto ${row.Status} sull'appuntamento ${appointmentId}: importato come prenotato.`,
+        );
+      }
+
+      const hasPatient =
+        row.idPaziente !== null && row.idPaziente !== undefined;
       const reminder = !looksLikeName(row.Subject);
       const mapped = toAllMed(row, !hasPatient, reminder);
 
-      if (!mapped.appointment_time || mapped.medistudio_appointment_id == null) {
+      if (!mapped.appointment_time) {
         stats.skipped += 1;
         continue;
       }
@@ -640,75 +1087,149 @@ async function runOnce(): Promise<void> {
       }
 
       try {
-        if (seen.has(mapped.medistudio_appointment_id)) {
-          const patientId = seen.get(mapped.medistudio_appointment_id);
+        if (seen.has(appointmentId)) {
+          const patientId = seen.get(appointmentId);
           if (!patientId) {
             stats.skipped += 1;
-            if (APPLY) {
-              await withTransaction((tx) =>
-                touchSyncSeen(tx, mapped.medistudio_appointment_id),
-              );
-            }
             continue;
           }
 
           const patient = patientById.get(patientId);
           if (!patient) {
             stats.skipped += 1;
-            if (APPLY) {
-              await withTransaction((tx) =>
-                touchSyncSeen(tx, mapped.medistudio_appointment_id),
-              );
+            continue;
+          }
+
+          if (
+            patient.status === "completato" ||
+            patient.status === "in_archivio"
+          ) {
+            if (anagFieldsChanged(patient, mapped)) {
+              if (!APPLY) {
+                console.log(
+                  `[DRY] aggiorna anagrafica ${patient.full_name} [${patient.status}]`,
+                );
+                stats.updated += 1;
+              } else {
+                await withTransaction((tx) =>
+                  txQuery(tx, UPDATE_ANAG, params(mapped, patient.id)),
+                );
+                patient.phone = mapped.phone ?? patient.phone;
+                patient.tax_code = mapped.tax_code ?? patient.tax_code;
+                patient.birth_date = mapped.birth_date ?? patient.birth_date;
+                patient.sms_optout = mapped.sms_optout;
+                patient.medistudio_status = mapped.medistudio_status;
+                stats.updated += 1;
+              }
             }
             continue;
           }
 
-          if (!APPLY) {
-            const action =
-              patient.status === "completato" ||
-              patient.status === "in_archivio"
-                ? "skip"
-                : "update";
-            if (action === "skip") stats.skipped += 1;
-            else stats.updated += 1;
-            console.log(
-              `[DRY] ${action} ${mapped.full_name} (${mapped.appointment_time}) [${patient.status}]`,
-            );
+          // Un annullato che ricompare attivo in Medistudio torna prenotato.
+          if (patient.status === "annullato") {
+            if (!APPLY) {
+              console.log(`[DRY] riattiva ${patient.full_name}`);
+              stats.updated += 1;
+              continue;
+            }
+            const rows = await query<{ id: string }>(REACTIVATE_PATIENT, {
+              ...params(mapped, patient.id),
+            });
+            if (rows.length) {
+              patient.status = "prenotato";
+              patient.medistudio_event = null;
+              patient.appointment_time = mapped.appointment_time;
+              patient.medistudio_status = mapped.medistudio_status;
+              stats.updated += 1;
+            }
             continue;
           }
 
-          const result = await withTransaction(async (tx) => {
-            const outcome = await updatePatient(tx, patient, mapped);
-            await touchSyncSeen(tx, mapped.medistudio_appointment_id);
-            return outcome;
-          });
-          if (result === "updated") stats.updated += 1;
-          else stats.skipped += 1;
+          if (patient.status === "in_attesa" || patient.status === "in_visita") {
+            const moved =
+              wallClock(patient.appointment_time) !==
+              mapped.appointment_time;
+
+            if (moved && mapped.appointment_time) {
+              const outcome = await movePatient(
+                patient,
+                mapped.appointment_time,
+                mapped.appointment_end,
+                mapped.medistudio_status,
+              );
+              if (outcome === "moved") {
+                stats.moved += 1;
+                patient.appointment_time = mapped.appointment_time;
+                patient.appointment_end = mapped.appointment_end;
+                patient.medistudio_status = mapped.medistudio_status;
+                patient.medistudio_event = "spostato";
+              } else if (outcome === "updated") {
+                stats.updated += 1;
+                patient.appointment_time = mapped.appointment_time;
+                patient.appointment_end = mapped.appointment_end;
+                patient.medistudio_status = mapped.medistudio_status;
+              }
+              continue;
+            }
+
+            if (anagFieldsChanged(patient, mapped)) {
+              if (!APPLY) {
+                console.log(`[DRY] aggiorna ${patient.full_name} [${patient.status}]`);
+                stats.updated += 1;
+              } else {
+                await withTransaction((tx) =>
+                  txQuery(tx, UPDATE_ANAG, params(mapped, patient.id)),
+                );
+                patient.medistudio_status = mapped.medistudio_status;
+                patient.medistudio_event =
+                  patient.medistudio_event === "annullato"
+                    ? null
+                    : patient.medistudio_event;
+                stats.updated += 1;
+              }
+            }
+            continue;
+          }
+
+          if (patientNeedsPrenotatoUpdate(patient, mapped)) {
+            if (!APPLY) {
+              console.log(
+                `[DRY] update ${mapped.full_name} (${mapped.appointment_time}) [${patient.status}]`,
+              );
+              stats.updated += 1;
+            } else {
+              await withTransaction((tx) =>
+                txQuery(tx, UPDATE_PRENOTATO, params(mapped, patient.id)),
+              );
+              patient.full_name = mapped.full_name;
+              patient.appointment_time = mapped.appointment_time;
+              patient.appointment_end = mapped.appointment_end;
+              patient.assigned_doctor_name = mapped.assigned_doctor_name;
+              patient.medistudio_status = mapped.medistudio_status;
+              patient.medistudio_event = null;
+              stats.updated += 1;
+            }
+          }
           continue;
         }
 
         const existing = findExisting(patients, mapped);
         if (existing) {
           if (!APPLY) {
-            stats.updated += 1;
             console.log(
               `[DRY] match ${mapped.full_name} (${mapped.appointment_time}) -> ${existing.full_name} [${existing.status}]`,
             );
+            stats.updated += 1;
             continue;
           }
-          const outcome = await withTransaction(async (tx) => {
-            const result = await updatePatient(tx, existing, mapped);
-            await insertSyncSeen(
-              tx,
-              mapped.medistudio_appointment_id,
-              existing.id,
-            );
-            return result;
+          await withTransaction(async (tx) => {
+            await txQuery(tx, UPDATE_PRENOTATO, params(mapped, existing.id));
+            await insertSyncSeen(tx, appointmentId, existing.id);
           });
-          existing.medistudio_appointment_id = mapped.medistudio_appointment_id;
-          seen.set(mapped.medistudio_appointment_id, existing.id);
-          if (outcome === "updated") stats.updated += 1;
-          else stats.skipped += 1;
+          existing.medistudio_appointment_id = appointmentId;
+          existing.medistudio_status = mapped.medistudio_status;
+          seen.set(appointmentId, existing.id);
+          stats.updated += 1;
           console.log(
             `[SYNC] riconciliato ${mapped.full_name} -> ${existing.full_name}`,
           );
@@ -716,10 +1237,10 @@ async function runOnce(): Promise<void> {
         }
 
         if (!APPLY) {
-          stats.created += 1;
           console.log(
             `[DRY] insert ${mapped.full_name} (${mapped.appointment_time})`,
           );
+          stats.created += 1;
           continue;
         }
 
@@ -730,17 +1251,19 @@ async function runOnce(): Promise<void> {
             params(mapped),
           );
           const id = inserted[0].id;
-          await insertSyncSeen(tx, mapped.medistudio_appointment_id, id);
+          await insertSyncSeen(tx, appointmentId, id);
           return id;
         });
-        seen.set(mapped.medistudio_appointment_id, newId);
+        seen.set(appointmentId, newId);
         const createdPatient = {
           id: newId,
           full_name: mapped.full_name,
           appointment_time: mapped.appointment_time,
           status: "prenotato",
           assigned_number: null,
-          medistudio_appointment_id: mapped.medistudio_appointment_id,
+          medistudio_appointment_id: appointmentId,
+          medistudio_status: mapped.medistudio_status,
+          medistudio_event: null,
           tax_code: mapped.tax_code,
         };
         patientById.set(newId, createdPatient);
@@ -749,23 +1272,38 @@ async function runOnce(): Promise<void> {
       } catch (rowErr: any) {
         stats.skipped += 1;
         console.error(
-          `[MEDISTUDIO] Riga ${mapped.medistudio_appointment_id} saltata: ${
+          `[MEDISTUDIO] Riga ${appointmentId} saltata: ${
             rowErr?.message || rowErr
           }`,
         );
       }
     }
 
+    // Dopo la finestra: spostamenti fuori finestra, disdette e cestino.
+    await reconcileOpenPatients(windowIds, stats);
+
+    await touchStaleSeen();
+    await cleanupLogs();
     await finishLog("ok");
-    console.log(
-      `[MEDISTUDIO] ${APPLY ? "APPLY" : "DRY-RUN"} ${FROM} -> ${TO}: ` +
-        `letti ${stats.read}, creati ${stats.created}, aggiornati ${stats.updated}, saltati ${stats.skipped}`,
-    );
+
+    const changed =
+      stats.created + stats.updated + stats.cancelled + stats.moved > 0;
+    if (
+      changed ||
+      !LOOP ||
+      Date.now() - lastSummaryLogAt >= 5 * 60 * 1000
+    ) {
+      lastSummaryLogAt = Date.now();
+      console.log(
+        `[MEDISTUDIO] ${APPLY ? "APPLY" : "DRY-RUN"} ${from} -> ${to}: ` +
+          `letti ${stats.read}, creati ${stats.created}, aggiornati ${stats.updated}, ` +
+          `annullati ${stats.cancelled}, spostati ${stats.moved}, saltati ${stats.skipped}`,
+      );
+    }
   } catch (err: any) {
     await finishLog("error", err);
-    console.error(
-      `[MEDISTUDIO] Errore sync: ${err?.message || err}`,
-    );
+    await closeMedistudioPool().catch(() => {});
+    console.error(`[MEDISTUDIO] Errore sync: ${err?.message || err}`);
     throw err;
   }
 }
@@ -775,6 +1313,7 @@ async function runOnce(): Promise<void> {
 async function main(): Promise<void> {
   if (!LOOP) {
     await runOnce();
+    await closeMedistudioPool();
     await closePool();
     return;
   }
@@ -783,6 +1322,7 @@ async function main(): Promise<void> {
   const stop = async () => {
     if (stopping) return;
     stopping = true;
+    await closeMedistudioPool().catch(() => {});
     await closePool().catch(() => {});
     process.exit(0);
   };
@@ -801,13 +1341,14 @@ async function main(): Promise<void> {
   };
 
   console.log(
-    `[MEDISTUDIO] Loop ogni ${Math.round(INTERVAL_MS / 1000)} s, finestra ${WINDOW_DAYS} giorni.`,
+    `[MEDISTUDIO] Loop ogni ${Math.round(INTERVAL_MS / 1000)} s, finestra ${WINDOW_DAYS} giorni, medici ogni 10 min.`,
   );
   await loop();
 }
 
 main().catch(async (err) => {
   console.error("[MEDISTUDIO] Errore fatale:", err?.message || err);
+  await closeMedistudioPool().catch(() => {});
   await closePool().catch(() => {});
   process.exit(1);
 });

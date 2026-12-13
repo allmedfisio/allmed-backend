@@ -75,11 +75,19 @@ export function getSalaSnapshot() {
     }));
 }
 
+/** "Studio 3" -> "3": chiave stabile per le stanze Socket.IO. */
+export function normalizeStudyKey(value: unknown): string {
+  return String(value ?? "")
+    .replace(/^Studio\s*/i, "")
+    .trim();
+}
+
 /** Payload di uno studio: solo i pazienti attivi dei medici di quello studio. */
 export function getStudioSnapshot(study: string) {
+  const key = normalizeStudyKey(study);
   const doctorIds = new Set(
     doctors
-      .filter((doctor) => String(doctor.study) === study)
+      .filter((doctor) => normalizeStudyKey(doctor.study) === key)
       .map((doctor) => doctor.id),
   );
 
@@ -101,7 +109,9 @@ export function getStudioSnapshot(study: string) {
 }
 
 function publishStudioSnapshots(io: Server): void {
-  const studies = new Set(doctors.map((doctor) => String(doctor.study)));
+  const studies = new Set(
+    doctors.map((doctor) => normalizeStudyKey(doctor.study)),
+  );
   studies.forEach((study) => {
     if (!study) return;
     io.to(`studio-${study}`).emit("studioSnapshot", getStudioSnapshot(study));
@@ -167,7 +177,8 @@ async function pollPatients(io: Server): Promise<void> {
             last_visit_date, tax_code, birth_date, service, study, notes,
             sms_optout, is_provisional, is_reminder,
             medistudio_appointment_id, medistudio_patient_id,
-            medistudio_doctor_id, medistudio_status, updated_at
+            medistudio_doctor_id, medistudio_status, medistudio_event,
+            updated_at
        FROM dbo.patients
       ORDER BY assigned_number ASC, appointment_time ASC`,
   );

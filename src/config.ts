@@ -31,6 +31,7 @@ function readJwtSecret(): string {
 }
 
 const DEFAULT_CORS_ORIGINS = [
+  "https://app.allmedfisio.it",
   "https://allmed-manager-frontend.web.app",
   "https://allmed-manager-frontend.firebaseapp.com",
   // Sviluppo locale (Ionic / Angular / Capacitor)

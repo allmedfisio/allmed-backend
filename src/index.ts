@@ -13,6 +13,7 @@ import authRoutes, { JwtUser, verifyToken } from "./routes/auth";
 import { setupTicketRoutes } from "./routes/ticket";
 import { setupWhatsappRoutes } from "./routes/whatsapp";
 import { setupMarketingRoutes } from "./routes/marketing";
+import { setupSyncRoutes } from "./routes/sync";
 import {
   canSeeLastPatient,
   getDoctorsSnapshot,
@@ -20,6 +21,7 @@ import {
   getSalaSnapshot,
   getStudioSnapshot,
   initRealtime,
+  normalizeStudyKey,
   stopRealtime,
 } from "./realtime";
 import {
@@ -78,6 +80,7 @@ app.use("/doctors", setupDoctorRoutes());
 app.use("/auth", authRoutes);
 app.use("/ticket", setupTicketRoutes());
 app.use("/whatsapp", setupWhatsappRoutes());
+app.use("/sync", setupSyncRoutes());
 app.use("/", setupMarketingRoutes()); // /r/:trackingId (pubblico) e /marketing/stats (protetto)
 app.use("/ping", setupPingRoutes());
 
@@ -206,7 +209,7 @@ io.on("connection", (socket) => {
       return;
     }
 
-    const study = String(studyId ?? "").trim();
+    const study = normalizeStudyKey(studyId);
     if (!/^[A-Za-z0-9_-]{1,20}$/.test(study)) {
       return;
     }
