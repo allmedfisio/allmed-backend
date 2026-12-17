@@ -100,10 +100,12 @@ function insertPatient(input) {
         const assignedNumber = input.status === "in_attesa" ? yield nextAssignedNumber() : null;
         const rows = yield (0, db_1.query)(`INSERT INTO dbo.patients
        (assigned_number, full_name, appointment_time, status,
-        assigned_doctor_name, assigned_doctor_id, phone, medistudio_doctor_id)
+        assigned_doctor_name, assigned_doctor_id, phone, medistudio_doctor_id,
+        source)
      OUTPUT INSERTED.*
      VALUES (@assigned_number, @full_name, @appointment_time, @status,
-             @doctor_name, @doctor_id, @phone, @medistudio_doctor_id)`, {
+             @doctor_name, @doctor_id, @phone, @medistudio_doctor_id,
+             'manual')`, {
             assigned_number: assignedNumber,
             full_name: input.full_name,
             appointment_time: input.appointment_time,
@@ -125,10 +127,21 @@ function setupPatientRoutes() {
         }
         try {
             const { full_name, assigned_doctor, appointment_time, status, phone, medistudio_doctor_id, } = parsed.data;
+            const normalizedTime = (0, dates_1.normalizeAppointmentTime)(appointment_time);
+            const existing = yield (0, db_1.queryOne)(`SELECT TOP (1) id
+             FROM dbo.patients
+            WHERE LOWER(LTRIM(RTRIM(full_name))) = LOWER(@full_name)
+              AND appointment_time = @appointment_time`, { full_name, appointment_time: normalizedTime });
+            if (existing) {
+                res.status(409).json({
+                    error: "Esiste già un appuntamento con lo stesso nome e orario (Medistudio o manuale)",
+                });
+                return;
+            }
             const { doctorId, doctorName } = yield resolveDoctor(assigned_doctor);
             const patient = yield insertPatient({
                 full_name,
-                appointment_time: (0, dates_1.normalizeAppointmentTime)(appointment_time),
+                appointment_time: normalizedTime,
                 status,
                 doctorId,
                 doctorName,
@@ -239,19 +252,82 @@ function setupPatientRoutes() {
                 // marcato completato nello stesso commit.
                 yield (0, db_1.txQuery)(transaction, `UPDATE dbo.patients
                 SET status = 'completato',
+                    completed_at = SYSUTCDATETIME(),
                     medistudio_event = NULL,
                     updated_at = SYSUTCDATETIME()
               WHERE assigned_doctor_id = @doctor_id
                 AND status = 'in_visita'
                 AND id <> @id`, { doctor_id: doctorId, id });
                 yield (0, db_1.txQuery)(transaction, `UPDATE dbo.patients
-                SET status = 'in_visita', updated_at = SYSUTCDATETIME()
+                SET status = 'in_visita',
+                    completed_at = NULL,
+                    updated_at = SYSUTCDATETIME()
               WHERE id = @id`, { id });
             }));
             res.json({ id, status: "in_visita" });
         }
         catch (err) {
             console.error("[PATIENTS] Errore in PUT /patients/:id/call:", err === null || err === void 0 ? void 0 : err.message);
+            res.status(500).json({ error: "Errore del server" });
+        }
+    }));
+    // Riassegna il medico di un paziente in attesa o in visita
+    router.put("/:id/doctor", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
+        const id = String(req.params.id);
+        if (!(0, dates_1.isUuid)(id)) {
+            res.status(404).json({ error: "Paziente non trovato" });
+            return;
+        }
+        const parsed = zod_1.z
+            .object({ doctor_id: zod_1.z.string().trim().min(1).max(50) })
+            .strict()
+            .safeParse(req.body);
+        if (!parsed.success || !(0, dates_1.isUuid)(parsed.data.doctor_id)) {
+            res.status(400).json({ error: "Medico non valido" });
+            return;
+        }
+        try {
+            const patient = yield (0, db_1.queryOne)(`SELECT status FROM dbo.patients WHERE id = @id`, { id });
+            if (!patient) {
+                res.status(404).json({ error: "Paziente non trovato" });
+                return;
+            }
+            if (patient.status !== "in_attesa" && patient.status !== "in_visita") {
+                res.status(409).json({
+                    error: "Riassegnazione consentita solo per pazienti in attesa o in visita",
+                });
+                return;
+            }
+            const doctor = yield (0, db_1.queryOne)(`SELECT id, name, active FROM dbo.doctors WHERE id = @id`, { id: parsed.data.doctor_id });
+            if (!doctor || !doctor.active) {
+                res.status(409).json({ error: "Il medico non è attivo" });
+                return;
+            }
+            if (patient.status === "in_visita") {
+                const busy = yield (0, db_1.queryOne)(`SELECT TOP (1) id FROM dbo.patients
+              WHERE assigned_doctor_id = @doctor_id
+                AND status = 'in_visita'
+                AND id <> @id`, { doctor_id: doctor.id, id });
+                if (busy) {
+                    res.status(409).json({
+                        error: "Il medico ha già un paziente in visita",
+                    });
+                    return;
+                }
+            }
+            yield (0, db_1.query)(`UPDATE dbo.patients
+              SET assigned_doctor_id = @doctor_id,
+                  assigned_doctor_name = @doctor_name,
+                  updated_at = SYSUTCDATETIME()
+            WHERE id = @id`, { id, doctor_id: doctor.id, doctor_name: doctor.name });
+            res.json({
+                id,
+                assigned_doctor_id: doctor.id,
+                assigned_doctor_name: doctor.name,
+            });
+        }
+        catch (err) {
+            console.error("[PATIENTS] Errore riassegnazione medico:", err === null || err === void 0 ? void 0 : err.message);
             res.status(500).json({ error: "Errore del server" });
         }
     }));

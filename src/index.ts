@@ -29,6 +29,10 @@ import {
   loginLimiter,
   whatsappSendLimiter,
 } from "./middleware/rateLimit";
+import {
+  startWhatsappScheduler,
+  stopWhatsappScheduler,
+} from "./whatsapp-scheduler";
 
 const app = express();
 
@@ -153,6 +157,9 @@ io.use((socket, next) => {
 
 if (!config.realtimeDisabled) {
   initRealtime(io);
+  if (process.env.WHATSAPP_SCHEDULER_DISABLED !== "1") {
+    startWhatsappScheduler();
+  }
 }
 
 io.on("connection", (socket) => {
@@ -236,6 +243,7 @@ function shutdown(signal: string): void {
   console.log(`[SERVER] ${signal}: chiusura in corso...`);
 
   stopRealtime();
+  stopWhatsappScheduler();
   io.close();
 
   httpServer.close(() => {

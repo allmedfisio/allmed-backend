@@ -53,6 +53,7 @@ function getDoctorsSnapshot(includeLastPatient = false) {
             id: doctor.id,
             name: doctor.name,
             study: doctor.study,
+            manual: doctor.manual,
         };
         if (!includeLastPatient) {
             return base;
@@ -96,7 +97,7 @@ function getStudioSnapshot(study) {
         doctorIds.has(patient.assigned_doctor_id) &&
         ACTIVE_STATUSES.includes(patient.status))
         .map((patient) => {
-        var _a, _b;
+        var _a, _b, _c, _d;
         return ({
             id: patient.id,
             full_name: patient.full_name,
@@ -104,6 +105,8 @@ function getStudioSnapshot(study) {
             assigned_doctor_id: patient.assigned_doctor_id,
             status: patient.status,
             appointment_time: (_b = patient.appointment_time) !== null && _b !== void 0 ? _b : null,
+            service: (_c = patient.service) !== null && _c !== void 0 ? _c : null,
+            notes: (_d = patient.notes) !== null && _d !== void 0 ? _d : null,
         });
     });
 }
@@ -134,12 +137,13 @@ function sameJson(a, b) {
 }
 function pollDoctors(io) {
     return __awaiter(this, void 0, void 0, function* () {
-        const rows = yield (0, db_1.query)(`SELECT d.id, d.name, d.study, d.last_patient
+        const rows = yield (0, db_1.query)(`SELECT d.id, d.name, d.study, d.last_patient, d.manual
        FROM dbo.doctors d
        LEFT JOIN dbo.medistudio_doctors m
          ON m.medistudio_doctor_id = d.medistudio_doctor_id
       WHERE d.medistudio_doctor_id IS NULL
          OR (m.obsoleto = 0 AND m.nascosto_agenda = 0)
+      AND d.active = 1
       ORDER BY d.created_at ASC, d.id ASC`);
         const next = rows.map(rows_1.mapDoctor);
         const previousById = new Map(doctors.map((doctor) => [doctor.id, doctor]));
@@ -172,7 +176,7 @@ function pollPatients(io) {
             sms_optout, is_provisional, is_reminder,
             medistudio_appointment_id, medistudio_patient_id,
             medistudio_doctor_id, medistudio_status, medistudio_event,
-            updated_at
+            whatsapp_sent_at, updated_at
        FROM dbo.patients
       ORDER BY assigned_number ASC, appointment_time ASC`);
         const next = rows.map(rows_1.mapPatient);

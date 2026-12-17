@@ -76,6 +76,14 @@ function setupWhatsappRoutes() {
                 res.status(400).json({ error: "Link di destinazione non consentito" });
                 return;
             }
+            // Consenso: se il paziente ha diniegoSMS, niente invio.
+            if (patientId && (0, dates_1.isUuid)(patientId)) {
+                const patient = yield (0, db_1.queryOne)(`SELECT sms_optout FROM dbo.patients WHERE id = @id`, { id: patientId });
+                if (patient === null || patient === void 0 ? void 0 : patient.sms_optout) {
+                    res.status(409).json({ error: "Il paziente non acconsente all'invio" });
+                    return;
+                }
+            }
             const patientSlug = cleanName
                 .toLowerCase()
                 .replace(/\s+/g, "-")
@@ -144,6 +152,13 @@ function setupWhatsappRoutes() {
                 // L'invio è già avvenuto: un errore di tracciamento non deve
                 // trasformarsi in un errore per l'utente.
                 console.error("⚠️ Errore salvataggio tracciamento:", (dbErr === null || dbErr === void 0 ? void 0 : dbErr.message) || dbErr);
+            }
+            // Marca l'esito sul paziente: icona verde persistente in segreteria.
+            if (patientId && (0, dates_1.isUuid)(patientId)) {
+                yield (0, db_1.query)(`UPDATE dbo.patients
+              SET whatsapp_sent_at = SYSUTCDATETIME(),
+                  updated_at = SYSUTCDATETIME()
+            WHERE id = @id`, { id: patientId }).catch(() => { });
             }
             res.json({
                 success: true,

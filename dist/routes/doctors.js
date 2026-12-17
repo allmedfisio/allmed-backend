@@ -49,13 +49,18 @@ function setupDoctorRoutes() {
         }
         try {
             const { name, study, medistudio_doctor_id } = parsed.data;
-            const rows = yield (0, db_1.query)(`INSERT INTO dbo.doctors (name, study, medistudio_doctor_id)
+            const today = (0, dates_1.todayInRome)();
+            const rows = yield (0, db_1.query)(`INSERT INTO dbo.doctors
+             (name, study, medistudio_doctor_id, active, manual, manual_on,
+              study_override_on)
            OUTPUT INSERTED.id, INSERTED.name, INSERTED.study,
                   INSERTED.medistudio_doctor_id
-           VALUES (@name, @study, @medistudio_doctor_id)`, {
+           VALUES (@name, @study, @medistudio_doctor_id, 1, 1, @today,
+                   @today)`, {
                 name,
                 study: String(study),
                 medistudio_doctor_id: medistudio_doctor_id !== null && medistudio_doctor_id !== void 0 ? medistudio_doctor_id : null,
+                today,
             });
             res.json(rows[0]);
         }
@@ -68,12 +73,13 @@ function setupDoctorRoutes() {
     router.get("/active-doctors", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria", "medico", "sala-attesa"), (req, res) => __awaiter(this, void 0, void 0, function* () {
         var _a, _b;
         try {
-            const rows = yield (0, db_1.query)(`SELECT d.id, d.name, d.study, d.last_patient
+            const rows = yield (0, db_1.query)(`SELECT d.id, d.name, d.study, d.last_patient, d.manual
              FROM dbo.doctors d
              LEFT JOIN dbo.medistudio_doctors m
                ON m.medistudio_doctor_id = d.medistudio_doctor_id
-            WHERE d.medistudio_doctor_id IS NULL
-               OR (m.obsoleto = 0 AND m.nascosto_agenda = 0)
+            WHERE d.active = 1
+              AND (d.medistudio_doctor_id IS NULL
+                   OR (m.obsoleto = 0 AND m.nascosto_agenda = 0))
             ORDER BY d.created_at ASC, d.id ASC`);
             const includeLastPatient = ((_a = req.user) === null || _a === void 0 ? void 0 : _a.role) === "admin" || ((_b = req.user) === null || _b === void 0 ? void 0 : _b.role) === "segreteria";
             const doctors = rows.map((row) => {
@@ -82,6 +88,7 @@ function setupDoctorRoutes() {
                     id: row.id,
                     name: row.name,
                     study: row.study,
+                    manual: Boolean(row.manual),
                 };
                 if (includeLastPatient) {
                     doctor.last_patient = (_a = row.last_patient) !== null && _a !== void 0 ? _a : null;
@@ -126,27 +133,57 @@ function setupDoctorRoutes() {
             res.status(500).json({ error: "Errore nel server" });
         }
     }));
-    // Rimuovere un medico dalla lista
+    // Cambiare lo studio del medico (override solo per oggi)
+    router.put("/:id/study", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
+        const id = String(req.params.id);
+        if (!(0, dates_1.isUuid)(id)) {
+            res.status(404).json({ error: "Medico non trovato" });
+            return;
+        }
+        const parsed = zod_1.z
+            .object({ study: zod_1.z.string().trim().min(1).max(50) })
+            .strict()
+            .safeParse(req.body);
+        if (!parsed.success) {
+            res.status(400).json({ error: "Studio non valido" });
+            return;
+        }
+        try {
+            const updated = yield (0, db_1.query)(`UPDATE dbo.doctors
+              SET study = @study,
+                  study_override_on = @today,
+                  updated_at = SYSUTCDATETIME()
+            OUTPUT INSERTED.id
+            WHERE id = @id`, { id, study: parsed.data.study, today: (0, dates_1.todayInRome)() });
+            if (updated.length === 0) {
+                res.status(404).json({ error: "Medico non trovato" });
+                return;
+            }
+            res.json({ id, study: parsed.data.study });
+        }
+        catch (err) {
+            console.error("[DOCTORS] Errore modifica studio:", err === null || err === void 0 ? void 0 : err.message);
+            res.status(500).json({ error: "Errore nel server" });
+        }
+    }));
+    // Rimuovere un medico dalla lista (override solo per oggi)
     router.delete("/:id", auth_1.authenticateToken, (0, auth_1.authorizeRoles)("admin", "segreteria"), (req, res) => __awaiter(this, void 0, void 0, function* () {
         const id = String(req.params.id);
         // Idempotente come Firestore: un id inesistente non è un errore.
         if (!(0, dates_1.isUuid)(id)) {
-            res.json({ message: "Medico rimosso" });
+            res.json({ message: "Medico rimosso per oggi" });
             return;
         }
         try {
-            yield (0, db_1.withTransaction)((transaction) => __awaiter(this, void 0, void 0, function* () {
-                // Prima chiudiamo le visite in corso: il FK ON DELETE SET NULL
-                // azzererebbe assigned_doctor_id e perderemmo il collegamento.
-                yield (0, db_1.txQuery)(transaction, `UPDATE dbo.patients
-                SET status = 'completato', updated_at = SYSUTCDATETIME()
-              WHERE assigned_doctor_id = @doctor_id
-                AND status = 'in_visita'`, { doctor_id: id });
-                yield (0, db_1.txQuery)(transaction, `DELETE FROM dbo.doctors WHERE id = @id`, {
-                    id,
-                });
-            }));
-            res.json({ message: "Medico rimosso" });
+            // Non si cancella la riga e non si toccano i pazienti: si nasconde il
+            // medico solo per oggi. I pazienti in attesa/visita restano visibili e
+            // possono essere riassegnati. Il sync lo riattiva domani se in turno.
+            yield (0, db_1.query)(`UPDATE dbo.doctors
+              SET active = 0,
+                  removed_on = @today,
+                  updated_at = SYSUTCDATETIME()
+            WHERE id = @id`, { id, today: (0, dates_1.todayInRome)() });
+            res.json({ message: "Medico rimosso per oggi" });
         }
         catch (err) {
             console.error("[DOCTORS] Errore rimozione medico:", err === null || err === void 0 ? void 0 : err.message);
@@ -164,8 +201,9 @@ function setupDoctorRoutes() {
              FROM dbo.doctors d
              LEFT JOIN dbo.medistudio_doctors m
                ON m.medistudio_doctor_id = d.medistudio_doctor_id
-            WHERE d.medistudio_doctor_id IS NULL
-               OR (m.obsoleto = 0 AND m.nascosto_agenda = 0)`);
+            WHERE d.active = 1
+              AND (d.medistudio_doctor_id IS NULL
+                   OR (m.obsoleto = 0 AND m.nascosto_agenda = 0))`);
             const byName = new Map(activeDoctors.map((doctor) => [
                 doctor.name,
                 {

@@ -46,6 +46,7 @@ export function getDoctorsSnapshot(includeLastPatient = false) {
       id: doctor.id,
       name: doctor.name,
       study: doctor.study,
+      manual: doctor.manual,
     };
     if (!includeLastPatient) {
       return base;
@@ -105,6 +106,8 @@ export function getStudioSnapshot(study: string) {
       assigned_doctor_id: patient.assigned_doctor_id,
       status: patient.status,
       appointment_time: patient.appointment_time ?? null,
+      service: patient.service ?? null,
+      notes: patient.notes ?? null,
     }));
 }
 
@@ -139,12 +142,13 @@ function sameJson(a: unknown, b: unknown): boolean {
 
 async function pollDoctors(io: Server): Promise<void> {
   const rows = await query<DoctorRow>(
-    `SELECT d.id, d.name, d.study, d.last_patient
+    `SELECT d.id, d.name, d.study, d.last_patient, d.manual
        FROM dbo.doctors d
        LEFT JOIN dbo.medistudio_doctors m
          ON m.medistudio_doctor_id = d.medistudio_doctor_id
       WHERE d.medistudio_doctor_id IS NULL
          OR (m.obsoleto = 0 AND m.nascosto_agenda = 0)
+      AND d.active = 1
       ORDER BY d.created_at ASC, d.id ASC`,
   );
   const next = rows.map(mapDoctor);
@@ -182,7 +186,7 @@ async function pollPatients(io: Server): Promise<void> {
             sms_optout, is_provisional, is_reminder,
             medistudio_appointment_id, medistudio_patient_id,
             medistudio_doctor_id, medistudio_status, medistudio_event,
-            updated_at
+            whatsapp_sent_at, updated_at
        FROM dbo.patients
       ORDER BY assigned_number ASC, appointment_time ASC`,
   );

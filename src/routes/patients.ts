@@ -115,10 +115,12 @@ async function insertPatient(input: NewPatientInput): Promise<PatientDto> {
   const rows = await query<PatientRow>(
     `INSERT INTO dbo.patients
        (assigned_number, full_name, appointment_time, status,
-        assigned_doctor_name, assigned_doctor_id, phone, medistudio_doctor_id)
+        assigned_doctor_name, assigned_doctor_id, phone, medistudio_doctor_id,
+        source)
      OUTPUT INSERTED.*
      VALUES (@assigned_number, @full_name, @appointment_time, @status,
-             @doctor_name, @doctor_id, @phone, @medistudio_doctor_id)`,
+             @doctor_name, @doctor_id, @phone, @medistudio_doctor_id,
+             'manual')`,
     {
       assigned_number: assignedNumber,
       full_name: input.full_name,
@@ -157,10 +159,26 @@ export function setupPatientRoutes() {
           medistudio_doctor_id,
         } = parsed.data;
 
+        const normalizedTime = normalizeAppointmentTime(appointment_time)!;
+        const existing = await queryOne<{ id: string }>(
+          `SELECT TOP (1) id
+             FROM dbo.patients
+            WHERE LOWER(LTRIM(RTRIM(full_name))) = LOWER(@full_name)
+              AND appointment_time = @appointment_time`,
+          { full_name, appointment_time: normalizedTime },
+        );
+        if (existing) {
+          res.status(409).json({
+            error:
+              "Esiste già un appuntamento con lo stesso nome e orario (Medistudio o manuale)",
+          });
+          return;
+        }
+
         const { doctorId, doctorName } = await resolveDoctor(assigned_doctor);
         const patient = await insertPatient({
           full_name,
-          appointment_time: normalizeAppointmentTime(appointment_time)!,
+          appointment_time: normalizedTime,
           status,
           doctorId,
           doctorName,
@@ -314,6 +332,7 @@ export function setupPatientRoutes() {
             transaction,
             `UPDATE dbo.patients
                 SET status = 'completato',
+                    completed_at = SYSUTCDATETIME(),
                     medistudio_event = NULL,
                     updated_at = SYSUTCDATETIME()
               WHERE assigned_doctor_id = @doctor_id
@@ -325,7 +344,9 @@ export function setupPatientRoutes() {
           await txQuery(
             transaction,
             `UPDATE dbo.patients
-                SET status = 'in_visita', updated_at = SYSUTCDATETIME()
+                SET status = 'in_visita',
+                    completed_at = NULL,
+                    updated_at = SYSUTCDATETIME()
               WHERE id = @id`,
             { id },
           );
@@ -337,6 +358,88 @@ export function setupPatientRoutes() {
           "[PATIENTS] Errore in PUT /patients/:id/call:",
           err?.message,
         );
+        res.status(500).json({ error: "Errore del server" });
+      }
+    },
+  );
+
+  // Riassegna il medico di un paziente in attesa o in visita
+  router.put(
+    "/:id/doctor",
+    authenticateToken,
+    authorizeRoles("admin", "segreteria"),
+    async (req, res): Promise<void> => {
+      const id = String(req.params.id);
+      if (!isUuid(id)) {
+        res.status(404).json({ error: "Paziente non trovato" });
+        return;
+      }
+      const parsed = z
+        .object({ doctor_id: z.string().trim().min(1).max(50) })
+        .strict()
+        .safeParse(req.body);
+      if (!parsed.success || !isUuid(parsed.data.doctor_id)) {
+        res.status(400).json({ error: "Medico non valido" });
+        return;
+      }
+      try {
+        const patient = await queryOne<{ status: string }>(
+          `SELECT status FROM dbo.patients WHERE id = @id`,
+          { id },
+        );
+        if (!patient) {
+          res.status(404).json({ error: "Paziente non trovato" });
+          return;
+        }
+        if (patient.status !== "in_attesa" && patient.status !== "in_visita") {
+          res.status(409).json({
+            error:
+              "Riassegnazione consentita solo per pazienti in attesa o in visita",
+          });
+          return;
+        }
+        const doctor = await queryOne<{
+          id: string;
+          name: string;
+          active: boolean;
+        }>(
+          `SELECT id, name, active FROM dbo.doctors WHERE id = @id`,
+          { id: parsed.data.doctor_id },
+        );
+        if (!doctor || !doctor.active) {
+          res.status(409).json({ error: "Il medico non è attivo" });
+          return;
+        }
+        if (patient.status === "in_visita") {
+          const busy = await queryOne<{ id: string }>(
+            `SELECT TOP (1) id FROM dbo.patients
+              WHERE assigned_doctor_id = @doctor_id
+                AND status = 'in_visita'
+                AND id <> @id`,
+            { doctor_id: doctor.id, id },
+          );
+          if (busy) {
+            res.status(409).json({
+              error: "Il medico ha già un paziente in visita",
+            });
+            return;
+          }
+        }
+        await query(
+          `UPDATE dbo.patients
+              SET assigned_doctor_id = @doctor_id,
+                  assigned_doctor_name = @doctor_name,
+                  updated_at = SYSUTCDATETIME()
+            WHERE id = @id`,
+          { id, doctor_id: doctor.id, doctor_name: doctor.name },
+        );
+        res.json({
+          id,
+          assigned_doctor_id: doctor.id,
+          assigned_doctor_name: doctor.name,
+        });
+      } catch (err: any) {
+        console.error("[PATIENTS] Errore riassegnazione medico:", err?.message);
         res.status(500).json({ error: "Errore del server" });
       }
     },

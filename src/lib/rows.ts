@@ -25,6 +25,7 @@ export interface PatientRow {
   medistudio_doctor_id: number | null;
   medistudio_status: number | null;
   medistudio_event: "annullato" | "spostato" | null;
+  whatsapp_sent_at: Date | null;
   updated_at?: Date;
 }
 
@@ -51,6 +52,7 @@ export interface PatientDto {
   medistudio_appointment_id: number | null;
   medistudio_status: number | null;
   medistudio_event: "annullato" | "spostato" | null;
+  whatsapp_sent_at: string | null;
 }
 
 export function mapPatient(row: PatientRow): PatientDto {
@@ -76,6 +78,7 @@ export function mapPatient(row: PatientRow): PatientDto {
     medistudio_appointment_id: row.medistudio_appointment_id,
     medistudio_status: row.medistudio_status,
     medistudio_event: row.medistudio_event ?? null,
+    whatsapp_sent_at: toUtcIso(row.whatsapp_sent_at),
   };
 }
 
@@ -84,6 +87,7 @@ export interface DoctorRow {
   name: string;
   study: string;
   last_patient: string | null;
+  manual: boolean;
 }
 
 export interface DoctorDto {
@@ -91,6 +95,7 @@ export interface DoctorDto {
   name: string;
   study: string;
   last_patient: string | null;
+  manual: boolean;
 }
 
 export function mapDoctor(row: DoctorRow): DoctorDto {
@@ -99,6 +104,7 @@ export function mapDoctor(row: DoctorRow): DoctorDto {
     name: row.name,
     study: row.study,
     last_patient: row.last_patient ?? null,
+    manual: Boolean(row.manual),
   };
 }
 

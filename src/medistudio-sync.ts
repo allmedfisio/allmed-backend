@@ -362,6 +362,191 @@ async function syncMedici(medici: MedicoRow[]): Promise<void> {
   console.log(`[MEDISTUDIO] Medici sincronizzati: ${rows.length}`);
 }
 
+/* ── Medici attivi oggi (PresenzeMedici + fallback appuntamenti) ── */
+
+interface PresenceRow {
+  IdMedico: number;
+  IdStudio: number | null;
+}
+
+async function readPresenze(today: string): Promise<Map<number, number | null>> {
+  const pool = await getMedistudioPool();
+  const request = pool.request();
+  request.input("today", sql.VarChar(10), today);
+  const result = await request.query<PresenceRow>(
+    `SELECT IdMedico, IdStudio
+       FROM dbo.PresenzeMedici
+      WHERE CAST(Giorno AS date) = CAST(@today AS date)`,
+  );
+  const map = new Map<number, number | null>();
+  for (const row of result.recordset) {
+    const id = Number(row.IdMedico);
+    if (!Number.isFinite(id)) continue;
+    map.set(id, row.IdStudio == null ? null : Number(row.IdStudio));
+  }
+  return map;
+}
+
+async function readAppointmentDoctorIds(today: string): Promise<Set<number>> {
+  const pool = await getMedistudioPool();
+  const request = pool.request();
+  request.input("today", sql.VarChar(10), today);
+  const result = await request.query<{ ResourceID: number | null }>(
+    `SELECT DISTINCT ResourceID
+       FROM dbo.Appointments
+      WHERE StartDate >= CONVERT(datetime, @today)
+        AND StartDate <  DATEADD(day, 1, CONVERT(datetime, @today))
+        AND ResourceID IS NOT NULL
+        AND Status IS NOT NULL
+        AND Status NOT IN (-1, 2)`,
+  );
+  const set = new Set<number>();
+  for (const row of result.recordset) {
+    const id = Number(row.ResourceID);
+    if (Number.isFinite(id)) set.add(id);
+  }
+  return set;
+}
+
+/** "Studio {N}" da IdStudio; null se non è un codice studio valido. */
+function studioFromPresenceId(id: number | null | undefined): string | null {
+  if (id == null || !Number.isFinite(id) || id <= 0) return null;
+  return `Studio ${id}`;
+}
+
+function dateOnly(value: unknown): string | null {
+  if (!value) return null;
+  try {
+    return new Date(value as any).toISOString().slice(0, 10);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Attiva i medici in turno oggi (da PresenzeMedici), con fallback sui medici
+ * che hanno appuntamenti oggi. Esclude obsoleti, nascosti e INFERMERIA.
+ * Rispetta gli override del giorno: rimozione (removed_on), studio cambiato
+ * (study_override_on) e aggiunte manuali (manual/manual_on).
+ */
+async function syncActiveDoctors(medici: MedicoRow[]): Promise<void> {
+  const today = todayInRome();
+  const presenze = await readPresenze(today);
+  const apptDoctors = await readAppointmentDoctorIds(today);
+
+  const eligible = new Map<number, MedicoRow>();
+  for (const m of medici) {
+    const name = [m.titolo, m.cognome, m.nome]
+      .filter(Boolean)
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!name || /^infermeria\b/i.test(name)) continue;
+    if (m.obsoleto || m.NascostoAgenda) continue;
+    eligible.set(m.id, m);
+  }
+
+  const desired = new Map<number, { name: string; study: string | null }>();
+  const addDesired = (medId: number, presenceStudio: number | null) => {
+    const medico = eligible.get(medId);
+    if (!medico) return;
+    const name = [medico.titolo, medico.cognome, medico.nome]
+      .filter(Boolean)
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const study =
+      studioFromPresenceId(presenceStudio) ??
+      medico.studioUtilizzato ??
+      "N/A";
+    desired.set(medId, { name, study });
+  };
+
+  for (const [id, studio] of presenze) addDesired(id, studio);
+  for (const id of apptDoctors) {
+    if (!presenze.has(id)) addDesired(id, null);
+  }
+
+  if (!APPLY) {
+    console.log(`[DRY] medici attivi oggi: ${desired.size}`);
+    return;
+  }
+
+  const rows = await query<any>(
+    `SELECT id, name, study, medistudio_doctor_id, active, manual,
+            manual_on, removed_on, study_override_on
+       FROM dbo.doctors`,
+  );
+  const byMedistudio = new Map<number, any>();
+  for (const r of rows) {
+    if (r.medistudio_doctor_id != null) {
+      byMedistudio.set(Number(r.medistudio_doctor_id), r);
+    }
+  }
+
+  // Attiva / aggiorna i medici desiderati.
+  for (const [medId, d] of desired) {
+    const row = byMedistudio.get(medId);
+    if (row) {
+      if (dateOnly(row.removed_on) === today) continue; // rimosso oggi
+      const sets: string[] = [];
+      const params: Record<string, unknown> = { id: row.id };
+      if (!row.active) {
+        sets.push("active = 1");
+      }
+      if (dateOnly(row.study_override_on) !== today) {
+        if (String(row.study ?? "") !== String(d.study ?? "")) {
+          sets.push("study = @study");
+          params.study = d.study;
+        }
+      }
+      if (!row.manual && row.name !== d.name) {
+        sets.push("name = @name");
+        params.name = d.name;
+      }
+      if (dateOnly(row.removed_on) && dateOnly(row.removed_on) !== today) {
+        sets.push("removed_on = NULL");
+      }
+      if (
+        dateOnly(row.study_override_on) &&
+        dateOnly(row.study_override_on) !== today
+      ) {
+        sets.push("study_override_on = NULL");
+      }
+      if (sets.length) {
+        sets.push("updated_at = SYSUTCDATETIME()");
+        await query(
+          `UPDATE dbo.doctors SET ${sets.join(", ")} WHERE id = @id`,
+          params,
+        );
+      }
+    } else {
+      await query(
+        `INSERT INTO dbo.doctors (name, study, medistudio_doctor_id, active, manual)
+         VALUES (@name, @study, @medistudio_doctor_id, 1, 0)`,
+        { name: d.name, study: d.study, medistudio_doctor_id: medId },
+      );
+    }
+  }
+
+  // Disattiva chi non è più in turno oggi (salvo manuali di oggi).
+  for (const r of rows) {
+    if (!r.active) continue;
+    if (r.medistudio_doctor_id != null && desired.has(Number(r.medistudio_doctor_id))) {
+      continue;
+    }
+    if (r.manual && dateOnly(r.manual_on) === today) continue;
+    if (dateOnly(r.removed_on) === today) continue;
+    await query(
+      `UPDATE dbo.doctors SET active = 0, updated_at = SYSUTCDATETIME()
+        WHERE id = @id`,
+      { id: r.id },
+    );
+  }
+
+  console.log(`[MEDISTUDIO] Medici attivi oggi: ${desired.size}`);
+}
+
 /* ── Mapping ───────────────────────────────────────────────── */
 
 interface MappedPatient {
@@ -530,14 +715,14 @@ INSERT INTO dbo.patients
    assigned_doctor_name, assigned_doctor_id, phone, last_visit_date,
    tax_code, birth_date, service, study, notes, sms_optout,
    is_provisional, is_reminder, medistudio_appointment_id,
-   medistudio_patient_id, medistudio_doctor_id, medistudio_status)
+   medistudio_patient_id, medistudio_doctor_id, medistudio_status, source)
 OUTPUT INSERTED.id
 VALUES
   (@full_name, @appointment_time, @appointment_end, 'prenotato',
    @assigned_doctor_name, NULL, @phone, NULL,
    @tax_code, @birth_date, @service, @study, @notes, @sms_optout,
    @is_provisional, @is_reminder, @medistudio_appointment_id,
-   @medistudio_patient_id, @medistudio_doctor_id, @medistudio_status)`;
+   @medistudio_patient_id, @medistudio_doctor_id, @medistudio_status, 'medistudio')`;
 
 const UPDATE_PRENOTATO = `
 UPDATE dbo.patients SET
@@ -559,6 +744,7 @@ UPDATE dbo.patients SET
   medistudio_doctor_id = @medistudio_doctor_id,
   medistudio_status = @medistudio_status,
   medistudio_event = NULL,
+  source = 'medistudio',
   updated_at = SYSUTCDATETIME()
 WHERE id = @id`;
 
@@ -574,6 +760,7 @@ UPDATE dbo.patients SET
   medistudio_status = @medistudio_status,
   medistudio_event =
     CASE WHEN medistudio_event = 'annullato' THEN NULL ELSE medistudio_event END,
+  source = 'medistudio',
   updated_at = SYSUTCDATETIME()
 WHERE id = @id`;
 
@@ -598,6 +785,7 @@ UPDATE dbo.patients SET
   medistudio_doctor_id = @medistudio_doctor_id,
   medistudio_status = @medistudio_status,
   medistudio_event = NULL,
+  source = 'medistudio',
   updated_at = SYSUTCDATETIME()
 OUTPUT INSERTED.id
 WHERE id = @id AND status = 'annullato'`;
@@ -1016,6 +1204,7 @@ async function runOnce(): Promise<void> {
       try {
         const medici = await readMedici();
         await syncMedici(medici);
+        await syncActiveDoctors(medici);
         if (APPLY) lastDoctorsSyncAt = Date.now();
       } catch (err: any) {
         // Non bloccare il sync appuntamenti per un problema sui medici.

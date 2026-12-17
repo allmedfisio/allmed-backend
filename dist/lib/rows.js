@@ -29,6 +29,7 @@ function mapPatient(row) {
         medistudio_appointment_id: row.medistudio_appointment_id,
         medistudio_status: row.medistudio_status,
         medistudio_event: (_a = row.medistudio_event) !== null && _a !== void 0 ? _a : null,
+        whatsapp_sent_at: (0, dates_1.toUtcIso)(row.whatsapp_sent_at),
     };
 }
 function mapDoctor(row) {
@@ -38,6 +39,7 @@ function mapDoctor(row) {
         name: row.name,
         study: row.study,
         last_patient: (_a = row.last_patient) !== null && _a !== void 0 ? _a : null,
+        manual: Boolean(row.manual),
     };
 }
 function mapTicket(row) {

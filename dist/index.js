@@ -54,6 +54,7 @@ const marketing_1 = require("./routes/marketing");
 const sync_1 = require("./routes/sync");
 const realtime_1 = require("./realtime");
 const rateLimit_1 = require("./middleware/rateLimit");
+const whatsapp_scheduler_1 = require("./whatsapp-scheduler");
 const app = (0, express_1.default)();
 if (config_1.config.trustProxy) {
     app.set("trust proxy", 1);
@@ -147,6 +148,9 @@ io.use((socket, next) => {
 });
 if (!config_1.config.realtimeDisabled) {
     (0, realtime_1.initRealtime)(io);
+    if (process.env.WHATSAPP_SCHEDULER_DISABLED !== "1") {
+        (0, whatsapp_scheduler_1.startWhatsappScheduler)();
+    }
 }
 io.on("connection", (socket) => {
     const user = socket.data.user;
@@ -208,6 +212,7 @@ function shutdown(signal) {
     shuttingDown = true;
     console.log(`[SERVER] ${signal}: chiusura in corso...`);
     (0, realtime_1.stopRealtime)();
+    (0, whatsapp_scheduler_1.stopWhatsappScheduler)();
     io.close();
     httpServer.close(() => {
         void (0, db_1.closePool)().finally(() => process.exit(0));

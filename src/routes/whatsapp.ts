@@ -2,7 +2,7 @@ import { Router } from "express";
 import crypto from "crypto";
 import { z } from "zod";
 import { authenticateToken, authorizeRoles } from "./auth";
-import { query } from "../db";
+import { query, queryOne } from "../db";
 import { isUuid } from "../lib/dates";
 import { isSafeLandingUrl } from "../lib/urls";
 
@@ -74,6 +74,18 @@ export function setupWhatsappRoutes(): Router {
       if (!isSafeLandingUrl(finalLandingLink)) {
         res.status(400).json({ error: "Link di destinazione non consentito" });
         return;
+      }
+
+      // Consenso: se il paziente ha diniegoSMS, niente invio.
+      if (patientId && isUuid(patientId)) {
+        const patient = await queryOne<{ sms_optout: boolean }>(
+          `SELECT sms_optout FROM dbo.patients WHERE id = @id`,
+          { id: patientId },
+        );
+        if (patient?.sms_optout) {
+          res.status(409).json({ error: "Il paziente non acconsente all'invio" });
+          return;
+        }
       }
 
       const patientSlug =
@@ -162,6 +174,17 @@ export function setupWhatsappRoutes(): Router {
           "⚠️ Errore salvataggio tracciamento:",
           dbErr?.message || dbErr,
         );
+      }
+
+      // Marca l'esito sul paziente: icona verde persistente in segreteria.
+      if (patientId && isUuid(patientId)) {
+        await query(
+          `UPDATE dbo.patients
+              SET whatsapp_sent_at = SYSUTCDATETIME(),
+                  updated_at = SYSUTCDATETIME()
+            WHERE id = @id`,
+          { id: patientId },
+        ).catch(() => {});
       }
 
       res.json({

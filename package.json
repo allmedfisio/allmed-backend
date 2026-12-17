@@ -15,7 +15,9 @@
     "migrate:firestore": "node scripts/migrate-firestore.js",
     "migrate:firestore:apply": "node scripts/migrate-firestore.js --apply",
     "migrate:fase0": "node scripts/migrate-fase0.js",
-    "migrate:fase0:apply": "node scripts/migrate-fase0.js --apply"
+    "migrate:fase0:apply": "node scripts/migrate-fase0.js --apply",
+    "migrate:fase1": "node scripts/migrate-fase1.js",
+    "migrate:fase1:apply": "node scripts/migrate-fase1.js --apply"
   },
   "keywords": [],
   "author": "",

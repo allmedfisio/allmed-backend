@@ -1,8 +1,8 @@
 import express from "express";
 import { z } from "zod";
 import { authenticateToken, authorizeRoles } from "./auth";
-import { query, txQuery, withTransaction } from "../db";
-import { isUuid } from "../lib/dates";
+import { query } from "../db";
+import { isUuid, todayInRome } from "../lib/dates";
 import { DoctorDto, DoctorRow } from "../lib/rows";
 
 const router = express.Router();
@@ -45,20 +45,25 @@ export function setupDoctorRoutes() {
 
       try {
         const { name, study, medistudio_doctor_id } = parsed.data;
+        const today = todayInRome();
         const rows = await query<{
           id: string;
           name: string;
           study: string;
           medistudio_doctor_id: number | null;
         }>(
-          `INSERT INTO dbo.doctors (name, study, medistudio_doctor_id)
+          `INSERT INTO dbo.doctors
+             (name, study, medistudio_doctor_id, active, manual, manual_on,
+              study_override_on)
            OUTPUT INSERTED.id, INSERTED.name, INSERTED.study,
                   INSERTED.medistudio_doctor_id
-           VALUES (@name, @study, @medistudio_doctor_id)`,
+           VALUES (@name, @study, @medistudio_doctor_id, 1, 1, @today,
+                   @today)`,
           {
             name,
             study: String(study),
             medistudio_doctor_id: medistudio_doctor_id ?? null,
+            today,
           },
         );
 
@@ -78,12 +83,13 @@ export function setupDoctorRoutes() {
     async (req: any, res) => {
       try {
         const rows = await query<DoctorRow>(
-          `SELECT d.id, d.name, d.study, d.last_patient
+          `SELECT d.id, d.name, d.study, d.last_patient, d.manual
              FROM dbo.doctors d
              LEFT JOIN dbo.medistudio_doctors m
                ON m.medistudio_doctor_id = d.medistudio_doctor_id
-            WHERE d.medistudio_doctor_id IS NULL
-               OR (m.obsoleto = 0 AND m.nascosto_agenda = 0)
+            WHERE d.active = 1
+              AND (d.medistudio_doctor_id IS NULL
+                   OR (m.obsoleto = 0 AND m.nascosto_agenda = 0))
             ORDER BY d.created_at ASC, d.id ASC`,
         );
 
@@ -95,6 +101,7 @@ export function setupDoctorRoutes() {
             id: row.id,
             name: row.name,
             study: row.study,
+            manual: Boolean(row.manual),
           };
           if (includeLastPatient) {
             doctor.last_patient = row.last_patient ?? null;
@@ -156,7 +163,48 @@ export function setupDoctorRoutes() {
     },
   );
 
-  // Rimuovere un medico dalla lista
+  // Cambiare lo studio del medico (override solo per oggi)
+  router.put(
+    "/:id/study",
+    authenticateToken,
+    authorizeRoles("admin", "segreteria"),
+    async (req: any, res: any) => {
+      const id = String(req.params.id);
+      if (!isUuid(id)) {
+        res.status(404).json({ error: "Medico non trovato" });
+        return;
+      }
+      const parsed = z
+        .object({ study: z.string().trim().min(1).max(50) })
+        .strict()
+        .safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: "Studio non valido" });
+        return;
+      }
+      try {
+        const updated = await query<{ id: string }>(
+          `UPDATE dbo.doctors
+              SET study = @study,
+                  study_override_on = @today,
+                  updated_at = SYSUTCDATETIME()
+            OUTPUT INSERTED.id
+            WHERE id = @id`,
+          { id, study: parsed.data.study, today: todayInRome() },
+        );
+        if (updated.length === 0) {
+          res.status(404).json({ error: "Medico non trovato" });
+          return;
+        }
+        res.json({ id, study: parsed.data.study });
+      } catch (err: any) {
+        console.error("[DOCTORS] Errore modifica studio:", err?.message);
+        res.status(500).json({ error: "Errore nel server" });
+      }
+    },
+  );
+
+  // Rimuovere un medico dalla lista (override solo per oggi)
   router.delete(
     "/:id",
     authenticateToken,
@@ -166,29 +214,24 @@ export function setupDoctorRoutes() {
 
       // Idempotente come Firestore: un id inesistente non è un errore.
       if (!isUuid(id)) {
-        res.json({ message: "Medico rimosso" });
+        res.json({ message: "Medico rimosso per oggi" });
         return;
       }
 
       try {
-        await withTransaction(async (transaction) => {
-          // Prima chiudiamo le visite in corso: il FK ON DELETE SET NULL
-          // azzererebbe assigned_doctor_id e perderemmo il collegamento.
-          await txQuery(
-            transaction,
-            `UPDATE dbo.patients
-                SET status = 'completato', updated_at = SYSUTCDATETIME()
-              WHERE assigned_doctor_id = @doctor_id
-                AND status = 'in_visita'`,
-            { doctor_id: id },
-          );
+        // Non si cancella la riga e non si toccano i pazienti: si nasconde il
+        // medico solo per oggi. I pazienti in attesa/visita restano visibili e
+        // possono essere riassegnati. Il sync lo riattiva domani se in turno.
+        await query(
+          `UPDATE dbo.doctors
+              SET active = 0,
+                  removed_on = @today,
+                  updated_at = SYSUTCDATETIME()
+            WHERE id = @id`,
+          { id, today: todayInRome() },
+        );
 
-          await txQuery(transaction, `DELETE FROM dbo.doctors WHERE id = @id`, {
-            id,
-          });
-        });
-
-        res.json({ message: "Medico rimosso" });
+        res.json({ message: "Medico rimosso per oggi" });
       } catch (err: any) {
         console.error("[DOCTORS] Errore rimozione medico:", err?.message);
         res.status(500).json({ error: "Errore nel server" });
@@ -224,8 +267,9 @@ export function setupDoctorRoutes() {
              FROM dbo.doctors d
              LEFT JOIN dbo.medistudio_doctors m
                ON m.medistudio_doctor_id = d.medistudio_doctor_id
-            WHERE d.medistudio_doctor_id IS NULL
-               OR (m.obsoleto = 0 AND m.nascosto_agenda = 0)`,
+            WHERE d.active = 1
+              AND (d.medistudio_doctor_id IS NULL
+                   OR (m.obsoleto = 0 AND m.nascosto_agenda = 0))`,
         );
 
         const byName = new Map(
