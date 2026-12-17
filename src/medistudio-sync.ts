@@ -1,7 +1,7 @@
 import "dotenv/config";
 import * as sql from "mssql";
 import { query, txQuery, withTransaction, closePool } from "./db";
-import { todayInRome } from "./lib/dates";
+import { isClosingTimeReached, todayInRome } from "./lib/dates";
 
 /**
  * Sync agenda Medistudio -> dbo.patients.
@@ -431,6 +431,9 @@ function dateOnly(value: unknown): string | null {
  */
 async function syncActiveDoctors(medici: MedicoRow[]): Promise<void> {
   const today = todayInRome();
+  // Dalle 20:15 la giornata è chiusa: nessun medico va (ri)attivato fino al
+  // giorno successivo, quando il sync riparte dai turni del nuovo giorno.
+  const afterClose = isClosingTimeReached();
   const presenze = await readPresenze(today);
   const apptDoctors = await readAppointmentDoctorIds(today);
 
@@ -462,13 +465,17 @@ async function syncActiveDoctors(medici: MedicoRow[]): Promise<void> {
     desired.set(medId, { name, study });
   };
 
-  for (const [id, studio] of presenze) addDesired(id, studio);
-  for (const id of apptDoctors) {
-    if (!presenze.has(id)) addDesired(id, null);
+  if (!afterClose) {
+    for (const [id, studio] of presenze) addDesired(id, studio);
+    for (const id of apptDoctors) {
+      if (!presenze.has(id)) addDesired(id, null);
+    }
   }
 
   if (!APPLY) {
-    console.log(`[DRY] medici attivi oggi: ${desired.size}`);
+    console.log(
+      `[DRY] medici attivi oggi: ${desired.size}${afterClose ? " (dopo chiusura 20:15)" : ""}`,
+    );
     return;
   }
 
@@ -530,12 +537,17 @@ async function syncActiveDoctors(medici: MedicoRow[]): Promise<void> {
   }
 
   // Disattiva chi non è più in turno oggi (salvo manuali di oggi).
+  // Dopo le 20:15 disattiva tutti, compresi i manuali aggiunti in giornata.
   for (const r of rows) {
     if (!r.active) continue;
-    if (r.medistudio_doctor_id != null && desired.has(Number(r.medistudio_doctor_id))) {
+    if (
+      !afterClose &&
+      r.medistudio_doctor_id != null &&
+      desired.has(Number(r.medistudio_doctor_id))
+    ) {
       continue;
     }
-    if (r.manual && dateOnly(r.manual_on) === today) continue;
+    if (!afterClose && r.manual && dateOnly(r.manual_on) === today) continue;
     if (dateOnly(r.removed_on) === today) continue;
     await query(
       `UPDATE dbo.doctors SET active = 0, updated_at = SYSUTCDATETIME()
@@ -544,7 +556,9 @@ async function syncActiveDoctors(medici: MedicoRow[]): Promise<void> {
     );
   }
 
-  console.log(`[MEDISTUDIO] Medici attivi oggi: ${desired.size}`);
+  console.log(
+    `[MEDISTUDIO] Medici attivi oggi: ${desired.size}${afterClose ? " (chiusura 20:15)" : ""}`,
+  );
 }
 
 /* ── Mapping ───────────────────────────────────────────────── */

@@ -141,9 +141,9 @@ function pollDoctors(io) {
        FROM dbo.doctors d
        LEFT JOIN dbo.medistudio_doctors m
          ON m.medistudio_doctor_id = d.medistudio_doctor_id
-      WHERE d.medistudio_doctor_id IS NULL
-         OR (m.obsoleto = 0 AND m.nascosto_agenda = 0)
-      AND d.active = 1
+      WHERE (d.medistudio_doctor_id IS NULL
+             OR (m.obsoleto = 0 AND m.nascosto_agenda = 0))
+        AND d.active = 1
       ORDER BY d.created_at ASC, d.id ASC`);
         const next = rows.map(rows_1.mapDoctor);
         const previousById = new Map(doctors.map((doctor) => [doctor.id, doctor]));

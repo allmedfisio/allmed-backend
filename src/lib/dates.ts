@@ -82,14 +82,35 @@ export function normalizeAppointmentTime(value: string): string | null {
 }
 
 /** Data odierna nel fuso della clinica, "YYYY-MM-DD". */
-export function todayInRome(): string {
+export function todayInRome(now: Date = new Date()): string {
   // en-CA produce direttamente il formato ISO YYYY-MM-DD.
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Europe/Rome",
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
-  }).format(new Date());
+  }).format(now);
+}
+
+/** Minuti trascorsi dalla mezzanotte a Roma (0–1439). */
+export function romeMinutesOfDay(now: Date = new Date()): number {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Rome",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(now);
+  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? 0);
+  const minute = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
+  return hour * 60 + minute;
+}
+
+/** La clinica chiude alle 20:00; alle 20:15 si chiude la giornata. */
+export const CLINIC_CLOSING_MINUTES = 20 * 60 + 15;
+
+/** Vero dalle 20:15 fino a mezzanotte (ora Europe/Rome). */
+export function isClosingTimeReached(now: Date = new Date()): boolean {
+  return romeMinutesOfDay(now) >= CLINIC_CLOSING_MINUTES;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

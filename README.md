@@ -182,6 +182,8 @@ Nessun valore è versionato: `.env`, `firebase-key.json` e `src/firebase-key.jso
 | `OPENWA_API_URL` | sì per WhatsApp | Base URL delle API OpenWA, con `/api` finale (default `http://localhost:2785/api`). |
 | `OPENWA_API_KEY` | sì per WhatsApp | Header `X-API-Key` verso OpenWA. |
 | `OPENWA_SESSION_ID` | sì per WhatsApp | ID della sessione WhatsApp da usare per l'invio. |
+| `WHATSAPP_SCHEDULER_DISABLED` | no | `1` spegne lo scheduler dell'invio automatico recensioni (solo test locali). Default: attivo. |
+| `DAY_ROLLOVER_DISABLED` | no | `1` spegne la chiusura automatica di fine giornata (medici e visite alle 20:15 Europe/Rome, solo test locali). Default: attivo. |
 
 Senza `OPENWA_API_KEY` o `OPENWA_SESSION_ID` il resto del gestionale funziona: solo
 l'invio WhatsApp risponde `503` con l'anteprima del messaggio.
@@ -202,6 +204,8 @@ l'invio WhatsApp risponde `503` con l'anteprima del messaggio.
 | `npm run migrate:firestore:apply` | Applica la migrazione Firestore → AllMedDB. |
 | `npm run migrate:fase0` | Migrazione Fase 0 (stato `annullato`, `medistudio_event`, contatori sync) in **dry-run**. |
 | `npm run migrate:fase0:apply` | Applica la migrazione Fase 0. Idempotente. |
+| `npm run migrate:fase1` | Migrazione Fase 1 (`patients.source/completed_at/whatsapp_sent_at/whatsapp_attempts`, `doctors.manual/manual_on/removed_on/study_override_on`, backfill `source='manual'`) in **dry-run**. |
+| `npm run migrate:fase1:apply` | Applica la migrazione Fase 1. Idempotente. |
 
 > **`dist/` è versionato di proposito.** Il deploy on-prem si appoggia ai file compilati
 > presenti nel repository. Se modifichi `src/` e non ricompili, il server esegue il codice
@@ -223,11 +227,12 @@ l'header `Authorization: Bearer <token>`; tra parentesi i ruoli ammessi.
 
 | Metodo | Percorso | Ruoli | Descrizione |
 |---|---|---|---|
-| `POST` | `/patients` | admin, segreteria | Crea un paziente. Body: `full_name`, `assigned_doctor` (id **o** nome), `appointment_time` (`YYYY-MM-DDTHH:mm[:ss]`), `status`, `phone` (opzionale). Il numero di coda è assegnato dalla sequenza `PatientNumberSeq`. |
-| `POST` | `/patients/bulk` | admin, segreteria | Import massivo: body `{ data: [...] }`, massimo **500** righe. Salta i duplicati (stesso nome + stesso orario). Risponde `{ created, processed }`. |
+| `POST` | `/patients` | admin, segreteria | Crea un paziente (`source = 'manual'`). Body: `full_name`, `assigned_doctor` (id **o** nome), `appointment_time` (`YYYY-MM-DDTHH:mm[:ss]`), `status`, `phone` (opzionale). Il numero di coda è assegnato dalla sequenza `PatientNumberSeq`. `409` se esiste già un paziente con lo stesso nome (case-insensitive) e lo stesso orario. |
+| `POST` | `/patients/bulk` | admin, segreteria | Import massivo: body `{ data: [...] }`, massimo **500** righe. Salta i duplicati (stesso nome + stesso orario) senza errore. Risponde `{ created, processed }`. |
 | `GET` | `/patients/waiting` | admin, segreteria | Tutti i pazienti ordinati per `assigned_number`. |
-| `PUT` | `/patients/:id/call` | admin, segreteria, medico | Chiama il paziente: porta a `in_visita` e completa automaticamente l'eventuale paziente già in visita dello stesso medico, in un'unica transazione. |
+| `PUT` | `/patients/:id/call` | admin, segreteria, medico | Chiama il paziente: porta a `in_visita` e completa automaticamente l'eventuale paziente già in visita dello stesso medico, in un'unica transazione. Sul completato imposta `completed_at` (base dell'invio WhatsApp automatico); tornando `in_visita` lo azzera. |
 | `PUT` | `/patients/:id/arrive` | admin, segreteria | Segnala l'arrivo: da `prenotato` a `in_attesa`, risolvendo e salvando `assigned_doctor_id`. `400` se il medico non è attivo. |
+| `PUT` | `/patients/:id/doctor` | admin, segreteria | Riassegna il medico di un paziente `prenotato`, `in_attesa` o `in_visita`. Body `{ doctor_id }`. `409` se il paziente è completato/archiviato, se il medico non è attivo o se ha già un paziente `in_visita`. |
 | `GET` | `/patients/doctor/:doctorId` | admin, segreteria, medico | `{ current, next }`: paziente in visita e prossimo in attesa (per `appointment_time`). |
 | `GET` | `/patients/study/:studyId` | admin, segreteria, medico | **Deprecata**, risponde `410`. Usa `/patients/doctor/:doctorId`. |
 | `PUT` | `/patients/:id` | admin, segreteria | Aggiornamento parziale con whitelist: `full_name`, `assigned_doctor_name`, `appointment_time`, `phone`. Campi extra o sconosciuti vengono rifiutati con `400`. |
@@ -247,10 +252,11 @@ l'header `Authorization: Bearer <token>`; tra parentesi i ruoli ammessi.
 
 | Metodo | Percorso | Ruoli | Descrizione |
 |---|---|---|---|
-| `POST` | `/doctors` | admin, segreteria | Body `{ name, study }`, entrambi obbligatori. |
-| `GET` | `/doctors/active-doctors` | tutti | Medici attivi presenti in `dbo.doctors`. |
+| `POST` | `/doctors` | admin, segreteria | Aggiunta manuale: `manual = 1`, `manual_on = oggi`. Body `{ name, study }`, entrambi obbligatori. Resta attivo per tutta la giornata anche senza presenza in Medistudio. |
+| `GET` | `/doctors/active-doctors` | tutti | Medici attivi presenti in `dbo.doctors` (esclusi quelli con `obsoleto`/`nascosto_agenda` in `medistudio_doctors`). Include `manual: boolean`. |
 | `PUT` | `/doctors/:id/call` | admin, segreteria, medico | Salva `last_patient` sul medico. Il body accetta solo `{ last_patient }`. |
-| `DELETE` | `/doctors/:id` | admin, segreteria | Elimina il medico e porta a `completato` i suoi pazienti `in_visita`, in un'unica transazione. |
+| `PUT` | `/doctors/:id/study` | admin, segreteria | Cambia lo studio del medico **solo per oggi** (`study_override_on = oggi`). Body `{ study }`. Il sync non lo sovrascrive fino al giorno successivo. |
+| `DELETE` | `/doctors/:id` | admin, segreteria | Nasconde il medico **solo per oggi** (`active = 0`, `removed_on = oggi`). Non cancella la riga e non tocca i pazienti; domani il sync lo riattiva se in turno. |
 | `GET` | `/doctors/all-doctors` | admin, segreteria | Unione tra `medistudio_doctors` (attivi: `obsoleto=0`, `nascosto_agenda=0`) e i `doctors` attivi, ordinata per cognome. I medici non ancora attivi hanno `id: "medistudio-<id>"`, `study` da Medistudio e `medistudio_doctor_id`. |
 | `GET` | `/doctors/doctor-list` | admin, segreteria | Medici da `medistudio_doctors` con `{ medistudio_doctor_id, name, study }`; esclusi `obsoleto`/`nascosto_agenda` e `INFERMERIA`. |
 
@@ -270,10 +276,29 @@ l'header `Authorization: Bearer <token>`; tra parentesi i ruoli ammessi.
 
 | Metodo | Percorso | Ruoli | Descrizione |
 |---|---|---|---|
-| `POST` | `/whatsapp/send` | admin, segreteria | Body `{ phoneNumber, patientName, landingLink?, patientId? }`, validato con zod. Normalizza il numero (prefisso `39`, solo cifre), accetta solo link HTTPS verso `allmedfisio.it`, genera un `short_hash` casuale a **64 bit**, invia via OpenWA e registra il messaggio. `503` se OpenWA non è configurato, `502` se OpenWA risponde male. Limite: 60 invii/ora per IP. |
+| `POST` | `/whatsapp/send` | admin, segreteria | Body `{ phoneNumber, patientName, landingLink?, patientId? }`, validato con zod. Normalizza il numero (prefisso `39`, solo cifre), accetta solo link HTTPS verso `allmedfisio.it`, genera un `short_hash` casuale a **64 bit**, invia via OpenWA e registra il messaggio. `409` se il paziente ha `sms_optout`. A invio riuscito aggiorna `patients.whatsapp_sent_at`. `503` se OpenWA non è configurato, `502` se OpenWA risponde male. Limite: 60 invii/ora per IP. |
 | `GET` | `/whatsapp/status` | admin, segreteria | `{ connected, session }` oppure `{ connected: false, ... }`. |
 | `GET` | `/r/:patientSlug/:shortHash` | **pubblica** | Link di tracking inserito nel messaggio. Registra il primo clic (`clicked_at`), **senza IP e user agent**, e reindirizza `302` alla landing ufficiale. Hash malformato o assente → home del sito. |
 | `GET` | `/marketing/stats?days=30` | admin, segreteria | `{ total_sent, total_clicked, click_rate, by_day[], recent[20] }` sui messaggi WhatsApp. `days` è limitato a 1–365 e le righe lette a 5000. |
+
+**Invio automatico recensioni** (`src/whatsapp-scheduler.ts`): avviato con il backend
+salvo `WHATSAPP_SCHEDULER_DISABLED=1`. Ogni 30 s cerca i pazienti `completato` con
+`completed_at` da almeno 10 minuti, `whatsapp_sent_at IS NULL`, `whatsapp_attempts < 3`,
+telefono presente, `sms_optout = 0`, non provvisori e non promemoria; invia con lo stesso
+`sendReviewMessage` dell'invio manuale (link `PUBLIC_TRACKING_BASE_URL` o
+`BACKEND_PUBLIC_URL`) e a invio riuscito valorizza `patients.whatsapp_sent_at` (icona verde
+in segreteria). Ogni fallimento incrementa `whatsapp_attempts`. Gli invii partono solo
+**dalle 08:00 alle 20:15 (Europe/Rome)**. Alle **20:15** viene chiusa l'eventuale visita
+ancora in corso e inviato subito l'ultimo blocco di messaggi in coda, senza attendere i
+10 minuti; dopo le 20:15 si riprende la mattina alle 08:00.
+
+**Fine giornata** (`src/day-rollover.ts`): avviato con il backend salvo
+`DAY_ROLLOVER_DISABLED=1`; la clinica chiude alle 20:00, quindi **alle 20:15
+(Europe/Rome)** disattiva tutti i medici ancora attivi e porta a `completato` i pazienti
+ancora `in_visita` (con `completed_at` valorizzato), così l'ultimo paziente della
+giornata compare in "Visite completate". I medici non vanno rimossi a fine giornata: il
+sync li riattiva il giorno dopo in base ai turni e, dopo le 20:15, non riattiva nessuno
+fino al giorno successivo.
 
 ### Diagnostica
 
@@ -368,9 +393,9 @@ socket.on("patientChanged", (patch) => console.log(patch));
 | Tabella | Campi principali |
 |---|---|
 | `dbo.admins` | `username`, `password_hash` (bcrypt), `role`, `avatar_url` |
-| `dbo.doctors` | `name`, `study`, `last_patient`, `medistudio_doctor_id` |
+| `dbo.doctors` | `name`, `study`, `last_patient`, `medistudio_doctor_id`, `manual`, `manual_on`, `removed_on`, `study_override_on` — attivi automatici da `PresenzeMedici` (fallback appuntamenti), override solo per oggi |
 | `dbo.medistudio_doctors` | `medistudio_doctor_id`, `name`, `study`, `obsoleto`, `nascosto_agenda` - medici sincronizzati da Medistudio |
-| `dbo.patients` | `full_name`, `assigned_number`, `appointment_time`, `status`, `assigned_doctor_name`, `assigned_doctor_id`, `phone`, `last_visit_date`, dati Medistudio (`medistudio_event` incluso) |
+| `dbo.patients` | `full_name`, `assigned_number`, `appointment_time`, `status`, `assigned_doctor_name`, `assigned_doctor_id`, `phone`, `last_visit_date`, `source` (`medistudio`/`manual`), `completed_at`, `whatsapp_sent_at`, `whatsapp_attempts`, dati Medistudio (`medistudio_event` incluso) |
 | `dbo.ticket_templates` | template del ticket stampato (riga unica `id = 1`) |
 | `dbo.whatsapp_messages` | `patient_id`, `patient_name`, `phone`, `chat_id`, `short_hash`, `patient_slug`, `sent_at`, `message_id`, `clicked_at`, `landing_link` |
 | `dbo.sync_log` | esito di ogni sync agenda Medistudio |
@@ -378,16 +403,17 @@ socket.on("patientChanged", (patch) => console.log(patch));
 **Ciclo di vita del paziente**
 
 ```
-prenotato ──arrive──▶ in_attesa ──call──▶ in_visita ──(chiamata del successivo
-                                                      o medico rimosso)──▶ completato
-                                                                              │
-                                                                          archive
-                                                                              ▼
-                                                                         in_archivio
+prenotato ──arrive──▶ in_attesa ──call──▶ in_visita ──(chiamata del successivo)──▶ completato
+                                                                                        │
+                                                                                    archive
+                                                                                        ▼
+                                                                                   in_archivio
 ```
 
-`assigned_number` è globale e progressivo: lo assegna la sequenza
-`dbo.PatientNumberSeq`, in modo atomico, al momento dell'inserimento.
+Quando la chiamata completa il precedente `in_visita` imposta `completed_at`; lo
+scheduler WhatsApp invia la recensione 10 minuti dopo. `assigned_number` è globale
+e progressivo: lo assegna la sequenza `dbo.PatientNumberSeq`, in modo atomico, al
+momento dell'inserimento (per gli `in_attesa`).
 
 **Ora e fuso**
 
@@ -647,10 +673,12 @@ già inviati continuano a funzionare.
 
 ```
 src/
-  index.ts              avvio Express, Helmet/CORS/rate limit, Socket.IO autenticato
+  index.ts              avvio Express, Helmet/CORS/rate limit, Socket.IO autenticato, scheduler
   config.ts             validazione env (JWT, CORS, trust proxy, realtime)
   db.ts                 pool SQL Server, query parametrizzate, transazioni
   realtime.ts           polling SQL e payload per ruolo
+  medistudio-sync.ts    sync agenda e medici attivi da Medistudio (PresenzeMedici + fallback)
+  whatsapp-scheduler.ts invio automatico recensioni 10 min dopo il completamento
   middleware/
     rateLimit.ts        limiter login, API e WhatsApp
   lib/
@@ -658,6 +686,7 @@ src/
     rows.ts             mapper righe SQL → contratto API
     sanitize.ts         sanitizzazione HTML/testo del ticket
     uploads.ts          cartella upload e URL pubblico
+    whatsapp-sender.ts  messaggio WhatsApp e tracciamento (manuale e automatico)
     urls.ts             allowlist landing e immagini HTTPS
   routes/
     auth.ts             login, me, middleware token e ruoli
@@ -671,6 +700,8 @@ scripts/
   seed-admin.js         crea/aggiorna un utente in dbo.admins
   medistudio-preview.js anteprima read-only dell'agenda Medistudio
   migrate-firestore.js  migrazione una tantum Firestore -> AllMedDB (dry-run/apply)
+  migrate-fase0.js      migrazione Fase 0 (annullato, medistudio_event, contatori sync)
+  migrate-fase1.js      migrazione Fase 1 (source, completed_at, whatsapp_sent_at/attempts, override medici)
 dist/                   output di `tsc`, versionato (usato dal deploy)
 uploads/                immagini ticket (runtime, ignorata da git)
 .env.example            tutte le variabili, senza segreti

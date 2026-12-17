@@ -55,6 +55,7 @@ const sync_1 = require("./routes/sync");
 const realtime_1 = require("./realtime");
 const rateLimit_1 = require("./middleware/rateLimit");
 const whatsapp_scheduler_1 = require("./whatsapp-scheduler");
+const day_rollover_1 = require("./day-rollover");
 const app = (0, express_1.default)();
 if (config_1.config.trustProxy) {
     app.set("trust proxy", 1);
@@ -148,6 +149,9 @@ io.use((socket, next) => {
 });
 if (!config_1.config.realtimeDisabled) {
     (0, realtime_1.initRealtime)(io);
+    if (process.env.DAY_ROLLOVER_DISABLED !== "1") {
+        (0, day_rollover_1.startDayRollover)();
+    }
     if (process.env.WHATSAPP_SCHEDULER_DISABLED !== "1") {
         (0, whatsapp_scheduler_1.startWhatsappScheduler)();
     }
@@ -212,6 +216,7 @@ function shutdown(signal) {
     shuttingDown = true;
     console.log(`[SERVER] ${signal}: chiusura in corso...`);
     (0, realtime_1.stopRealtime)();
+    (0, day_rollover_1.stopDayRollover)();
     (0, whatsapp_scheduler_1.stopWhatsappScheduler)();
     io.close();
     httpServer.close(() => {

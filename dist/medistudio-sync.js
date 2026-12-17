@@ -409,6 +409,9 @@ function syncActiveDoctors(medici) {
     return __awaiter(this, void 0, void 0, function* () {
         var _a, _b;
         const today = (0, dates_1.todayInRome)();
+        // Dalle 20:15 la giornata è chiusa: nessun medico va (ri)attivato fino al
+        // giorno successivo, quando il sync riparte dai turni del nuovo giorno.
+        const afterClose = (0, dates_1.isClosingTimeReached)();
         const presenze = yield readPresenze(today);
         const apptDoctors = yield readAppointmentDoctorIds(today);
         const eligible = new Map();
@@ -438,14 +441,16 @@ function syncActiveDoctors(medici) {
             const study = (_b = (_a = studioFromPresenceId(presenceStudio)) !== null && _a !== void 0 ? _a : medico.studioUtilizzato) !== null && _b !== void 0 ? _b : "N/A";
             desired.set(medId, { name, study });
         };
-        for (const [id, studio] of presenze)
-            addDesired(id, studio);
-        for (const id of apptDoctors) {
-            if (!presenze.has(id))
-                addDesired(id, null);
+        if (!afterClose) {
+            for (const [id, studio] of presenze)
+                addDesired(id, studio);
+            for (const id of apptDoctors) {
+                if (!presenze.has(id))
+                    addDesired(id, null);
+            }
         }
         if (!APPLY) {
-            console.log(`[DRY] medici attivi oggi: ${desired.size}`);
+            console.log(`[DRY] medici attivi oggi: ${desired.size}${afterClose ? " (dopo chiusura 20:15)" : ""}`);
             return;
         }
         const rows = yield (0, db_1.query)(`SELECT id, name, study, medistudio_doctor_id, active, manual,
@@ -496,20 +501,23 @@ function syncActiveDoctors(medici) {
             }
         }
         // Disattiva chi non è più in turno oggi (salvo manuali di oggi).
+        // Dopo le 20:15 disattiva tutti, compresi i manuali aggiunti in giornata.
         for (const r of rows) {
             if (!r.active)
                 continue;
-            if (r.medistudio_doctor_id != null && desired.has(Number(r.medistudio_doctor_id))) {
+            if (!afterClose &&
+                r.medistudio_doctor_id != null &&
+                desired.has(Number(r.medistudio_doctor_id))) {
                 continue;
             }
-            if (r.manual && dateOnly(r.manual_on) === today)
+            if (!afterClose && r.manual && dateOnly(r.manual_on) === today)
                 continue;
             if (dateOnly(r.removed_on) === today)
                 continue;
             yield (0, db_1.query)(`UPDATE dbo.doctors SET active = 0, updated_at = SYSUTCDATETIME()
         WHERE id = @id`, { id: r.id });
         }
-        console.log(`[MEDISTUDIO] Medici attivi oggi: ${desired.size}`);
+        console.log(`[MEDISTUDIO] Medici attivi oggi: ${desired.size}${afterClose ? " (chiusura 20:15)" : ""}`);
     });
 }
 function toAllMed(row, provisional, reminder) {

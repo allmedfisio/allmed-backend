@@ -33,6 +33,7 @@ import {
   startWhatsappScheduler,
   stopWhatsappScheduler,
 } from "./whatsapp-scheduler";
+import { startDayRollover, stopDayRollover } from "./day-rollover";
 
 const app = express();
 
@@ -157,6 +158,9 @@ io.use((socket, next) => {
 
 if (!config.realtimeDisabled) {
   initRealtime(io);
+  if (process.env.DAY_ROLLOVER_DISABLED !== "1") {
+    startDayRollover();
+  }
   if (process.env.WHATSAPP_SCHEDULER_DISABLED !== "1") {
     startWhatsappScheduler();
   }
@@ -243,6 +247,7 @@ function shutdown(signal: string): void {
   console.log(`[SERVER] ${signal}: chiusura in corso...`);
 
   stopRealtime();
+  stopDayRollover();
   stopWhatsappScheduler();
   io.close();
 

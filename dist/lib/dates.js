@@ -12,11 +12,14 @@
  * la `Z` finale.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.CLINIC_CLOSING_MINUTES = void 0;
 exports.toLocalIso = toLocalIso;
 exports.toDateOnly = toDateOnly;
 exports.toUtcIso = toUtcIso;
 exports.normalizeAppointmentTime = normalizeAppointmentTime;
 exports.todayInRome = todayInRome;
+exports.romeMinutesOfDay = romeMinutesOfDay;
+exports.isClosingTimeReached = isClosingTimeReached;
 exports.isUuid = isUuid;
 // Accetta anche i secondi frazionari e un eventuale suffisso di fuso
 // (`Z` o `+02:00`) prodotto da ion-datetime/JS. I componenti wall-clock
@@ -78,14 +81,33 @@ function normalizeAppointmentTime(value) {
     return `${year}-${month}-${day}T${pad(h)}:${pad(mi)}:${pad(s)}`;
 }
 /** Data odierna nel fuso della clinica, "YYYY-MM-DD". */
-function todayInRome() {
+function todayInRome(now = new Date()) {
     // en-CA produce direttamente il formato ISO YYYY-MM-DD.
     return new Intl.DateTimeFormat("en-CA", {
         timeZone: "Europe/Rome",
         year: "numeric",
         month: "2-digit",
         day: "2-digit",
-    }).format(new Date());
+    }).format(now);
+}
+/** Minuti trascorsi dalla mezzanotte a Roma (0–1439). */
+function romeMinutesOfDay(now = new Date()) {
+    var _a, _b, _c, _d;
+    const parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Europe/Rome",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+    }).formatToParts(now);
+    const hour = Number((_b = (_a = parts.find((p) => p.type === "hour")) === null || _a === void 0 ? void 0 : _a.value) !== null && _b !== void 0 ? _b : 0);
+    const minute = Number((_d = (_c = parts.find((p) => p.type === "minute")) === null || _c === void 0 ? void 0 : _c.value) !== null && _d !== void 0 ? _d : 0);
+    return hour * 60 + minute;
+}
+/** La clinica chiude alle 20:00; alle 20:15 si chiude la giornata. */
+exports.CLINIC_CLOSING_MINUTES = 20 * 60 + 15;
+/** Vero dalle 20:15 fino a mezzanotte (ora Europe/Rome). */
+function isClosingTimeReached(now = new Date()) {
+    return romeMinutesOfDay(now) >= exports.CLINIC_CLOSING_MINUTES;
 }
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Gli ID AllMedDB sono UNIQUEIDENTIFIER: evita errori SQL su input arbitrari. */

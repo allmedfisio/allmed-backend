@@ -292,9 +292,11 @@ function setupPatientRoutes() {
                 res.status(404).json({ error: "Paziente non trovato" });
                 return;
             }
-            if (patient.status !== "in_attesa" && patient.status !== "in_visita") {
+            if (patient.status !== "prenotato" &&
+                patient.status !== "in_attesa" &&
+                patient.status !== "in_visita") {
                 res.status(409).json({
-                    error: "Riassegnazione consentita solo per pazienti in attesa o in visita",
+                    error: "Riassegnazione consentita solo per pazienti in coda o prenotati",
                 });
                 return;
             }
@@ -355,9 +357,10 @@ function setupPatientRoutes() {
             }
             const doctor = yield (0, db_1.queryOne)(`SELECT TOP (1) id
              FROM dbo.doctors
-            WHERE (@medistudio_doctor_id IS NOT NULL
-                   AND medistudio_doctor_id = @medistudio_doctor_id)
-               OR name = @name
+            WHERE active = 1
+              AND ((@medistudio_doctor_id IS NOT NULL
+                    AND medistudio_doctor_id = @medistudio_doctor_id)
+                OR name = @name)
             ORDER BY CASE WHEN @medistudio_doctor_id IS NOT NULL
                            AND medistudio_doctor_id = @medistudio_doctor_id
                           THEN 0 ELSE 1 END`, {
