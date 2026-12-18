@@ -46,26 +46,87 @@ export function setupDoctorRoutes() {
       try {
         const { name, study, medistudio_doctor_id } = parsed.data;
         const today = todayInRome();
-        const rows = await query<{
-          id: string;
-          name: string;
-          study: string;
-          medistudio_doctor_id: number | null;
-        }>(
-          `INSERT INTO dbo.doctors
-             (name, study, medistudio_doctor_id, active, manual, manual_on,
-              study_override_on)
-           OUTPUT INSERTED.id, INSERTED.name, INSERTED.study,
-                  INSERTED.medistudio_doctor_id
-           VALUES (@name, @study, @medistudio_doctor_id, 1, 1, @today,
-                   @today)`,
-          {
-            name,
-            study: String(study),
-            medistudio_doctor_id: medistudio_doctor_id ?? null,
-            today,
-          },
-        );
+        const studyValue = String(study);
+
+        // Upsert: se il medico esiste già (per id Medistudio o, in mancanza,
+        // per nome) lo riattiva sulla stessa riga. Così reinserire un medico
+        // rimosso per errore oggi non crea duplicati e conserva l'id a cui
+        // sono legati i pazienti.
+        let existing: { id: string } | undefined;
+        if (medistudio_doctor_id != null) {
+          const rowsByMedistudio = await query<{ id: string }>(
+            `SELECT TOP 1 id
+               FROM dbo.doctors
+              WHERE medistudio_doctor_id = @medistudio_doctor_id
+              ORDER BY active DESC, updated_at DESC`,
+            { medistudio_doctor_id },
+          );
+          existing = rowsByMedistudio[0];
+        }
+        if (!existing) {
+          const rowsByName = await query<{ id: string }>(
+            `SELECT TOP 1 id
+               FROM dbo.doctors
+              WHERE LOWER(LTRIM(RTRIM(name))) = LOWER(@name)
+                AND (medistudio_doctor_id IS NULL
+                     OR medistudio_doctor_id = @medistudio_doctor_id)
+              ORDER BY active DESC, updated_at DESC`,
+            {
+              name,
+              medistudio_doctor_id: medistudio_doctor_id ?? null,
+            },
+          );
+          existing = rowsByName[0];
+        }
+
+        const rows = existing
+          ? await query<{
+              id: string;
+              name: string;
+              study: string;
+              medistudio_doctor_id: number | null;
+            }>(
+              `UPDATE dbo.doctors
+                  SET name = @name,
+                      study = @study,
+                      medistudio_doctor_id = COALESCE(@medistudio_doctor_id, medistudio_doctor_id),
+                      active = 1,
+                      removed_on = NULL,
+                      manual = 1,
+                      manual_on = @today,
+                      study_override_on = @today,
+                      updated_at = SYSUTCDATETIME()
+                OUTPUT INSERTED.id, INSERTED.name, INSERTED.study,
+                       INSERTED.medistudio_doctor_id
+                WHERE id = @id`,
+              {
+                id: existing.id,
+                name,
+                study: studyValue,
+                medistudio_doctor_id: medistudio_doctor_id ?? null,
+                today,
+              },
+            )
+          : await query<{
+              id: string;
+              name: string;
+              study: string;
+              medistudio_doctor_id: number | null;
+            }>(
+              `INSERT INTO dbo.doctors
+                 (name, study, medistudio_doctor_id, active, manual, manual_on,
+                  study_override_on)
+               OUTPUT INSERTED.id, INSERTED.name, INSERTED.study,
+                      INSERTED.medistudio_doctor_id
+               VALUES (@name, @study, @medistudio_doctor_id, 1, 1, @today,
+                       @today)`,
+              {
+                name,
+                study: studyValue,
+                medistudio_doctor_id: medistudio_doctor_id ?? null,
+                today,
+              },
+            );
 
         res.json(rows[0]);
       } catch (err: any) {

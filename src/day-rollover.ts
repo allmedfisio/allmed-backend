@@ -29,6 +29,7 @@ export async function deactivateDoctorsForClosing(
   const rows = await query<{ id: string }>(
     `UPDATE dbo.doctors
         SET active = 0,
+            last_patient = NULL,
             updated_at = SYSUTCDATETIME()
       OUTPUT INSERTED.id
       WHERE active = 1`,
@@ -74,6 +75,23 @@ export async function closeStaleVisits(
       `[DAY-ROLLOVER] Chiusi ${rows.length} pazienti rimasti in visita${afterClose ? " (chiusura giornata)" : " da un giorno precedente"}`,
     );
   }
+
+  // "Paziente in visita" in segreteria legge doctors.last_patient: se il
+  // medico non ha più nessun paziente in visita, il nome va azzerato.
+  await query(
+    `UPDATE d
+        SET d.last_patient = NULL,
+            d.updated_at = SYSUTCDATETIME()
+       FROM dbo.doctors d
+      WHERE d.last_patient IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1
+            FROM dbo.patients p
+           WHERE p.assigned_doctor_id = d.id
+             AND p.status = 'in_visita'
+        )`,
+  );
+
   return rows.length;
 }
 

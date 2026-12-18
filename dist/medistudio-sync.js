@@ -514,7 +514,10 @@ function syncActiveDoctors(medici) {
                 continue;
             if (dateOnly(r.removed_on) === today)
                 continue;
-            yield (0, db_1.query)(`UPDATE dbo.doctors SET active = 0, updated_at = SYSUTCDATETIME()
+            yield (0, db_1.query)(`UPDATE dbo.doctors
+          SET active = 0,
+              last_patient = NULL,
+              updated_at = SYSUTCDATETIME()
         WHERE id = @id`, { id: r.id });
         }
         console.log(`[MEDISTUDIO] Medici attivi oggi: ${desired.size}${afterClose ? " (chiusura 20:15)" : ""}`);

@@ -252,7 +252,7 @@ l'header `Authorization: Bearer <token>`; tra parentesi i ruoli ammessi.
 
 | Metodo | Percorso | Ruoli | Descrizione |
 |---|---|---|---|
-| `POST` | `/doctors` | admin, segreteria | Aggiunta manuale: `manual = 1`, `manual_on = oggi`. Body `{ name, study }`, entrambi obbligatori. Resta attivo per tutta la giornata anche senza presenza in Medistudio. |
+| `POST` | `/doctors` | admin, segreteria | Aggiunta manuale o riattivazione: upsert per `medistudio_doctor_id` (o per nome se assente). Se il medico esiste già lo riattiva sulla stessa riga (`active = 1`, `removed_on = NULL`, studio e override aggiornati per oggi), senza duplicati e conservando l'id a cui sono legati i pazienti. Imposta `manual = 1`, `manual_on = oggi`: resta attivo per tutta la giornata anche senza presenza in Medistudio. Body `{ name, study }`, entrambi obbligatori. |
 | `GET` | `/doctors/active-doctors` | tutti | Medici attivi presenti in `dbo.doctors` (esclusi quelli con `obsoleto`/`nascosto_agenda` in `medistudio_doctors`). Include `manual: boolean`. |
 | `PUT` | `/doctors/:id/call` | admin, segreteria, medico | Salva `last_patient` sul medico. Il body accetta solo `{ last_patient }`. |
 | `PUT` | `/doctors/:id/study` | admin, segreteria | Cambia lo studio del medico **solo per oggi** (`study_override_on = oggi`). Body `{ study }`. Il sync non lo sovrascrive fino al giorno successivo. |
@@ -296,7 +296,8 @@ ancora in corso e inviato subito l'ultimo blocco di messaggi in coda, senza atte
 `DAY_ROLLOVER_DISABLED=1`; la clinica chiude alle 20:00, quindi **alle 20:15
 (Europe/Rome)** disattiva tutti i medici ancora attivi e porta a `completato` i pazienti
 ancora `in_visita` (con `completed_at` valorizzato), così l'ultimo paziente della
-giornata compare in "Visite completate". I medici non vanno rimossi a fine giornata: il
+giornata compare in "Visite completate". Azzera anche `doctors.last_patient` quando il
+medico non ha più pazienti in visita, così in segreteria non resta un nome vecchio. I medici non vanno rimossi a fine giornata: il
 sync li riattiva il giorno dopo in base ai turni e, dopo le 20:15, non riattiva nessuno
 fino al giorno successivo.
 

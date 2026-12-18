@@ -550,7 +550,10 @@ async function syncActiveDoctors(medici: MedicoRow[]): Promise<void> {
     if (!afterClose && r.manual && dateOnly(r.manual_on) === today) continue;
     if (dateOnly(r.removed_on) === today) continue;
     await query(
-      `UPDATE dbo.doctors SET active = 0, updated_at = SYSUTCDATETIME()
+      `UPDATE dbo.doctors
+          SET active = 0,
+              last_patient = NULL,
+              updated_at = SYSUTCDATETIME()
         WHERE id = @id`,
       { id: r.id },
     );
