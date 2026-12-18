@@ -1,7 +1,10 @@
 import "dotenv/config";
 import * as sql from "mssql";
 import { query, txQuery, withTransaction, closePool } from "./db";
-import { isClosingTimeReached, todayInRome } from "./lib/dates";
+import {
+  isDoctorsClosingTimeReached,
+  todayInRome,
+} from "./lib/dates";
 
 /**
  * Sync agenda Medistudio -> dbo.patients.
@@ -431,9 +434,9 @@ function dateOnly(value: unknown): string | null {
  */
 async function syncActiveDoctors(medici: MedicoRow[]): Promise<void> {
   const today = todayInRome();
-  // Dalle 20:15 la giornata è chiusa: nessun medico va (ri)attivato fino al
-  // giorno successivo, quando il sync riparte dai turni del nuovo giorno.
-  const afterClose = isClosingTimeReached();
+  // Dalle 19:50 la giornata è chiusa per i medici: nessuno va (ri)attivato
+  // fino al giorno successivo, quando il sync riparte dai turni del nuovo giorno.
+  const afterClose = isDoctorsClosingTimeReached();
   const presenze = await readPresenze(today);
   const apptDoctors = await readAppointmentDoctorIds(today);
 
@@ -474,7 +477,7 @@ async function syncActiveDoctors(medici: MedicoRow[]): Promise<void> {
 
   if (!APPLY) {
     console.log(
-      `[DRY] medici attivi oggi: ${desired.size}${afterClose ? " (dopo chiusura 20:15)" : ""}`,
+      `[DRY] medici attivi oggi: ${desired.size}${afterClose ? " (dopo chiusura 19:50)" : ""}`,
     );
     return;
   }
@@ -537,7 +540,7 @@ async function syncActiveDoctors(medici: MedicoRow[]): Promise<void> {
   }
 
   // Disattiva chi non è più in turno oggi (salvo manuali di oggi).
-  // Dopo le 20:15 disattiva tutti, compresi i manuali aggiunti in giornata.
+  // Dalle 19:50 disattiva tutti, compresi i manuali aggiunti in giornata.
   for (const r of rows) {
     if (!r.active) continue;
     if (
@@ -560,7 +563,7 @@ async function syncActiveDoctors(medici: MedicoRow[]): Promise<void> {
   }
 
   console.log(
-    `[MEDISTUDIO] Medici attivi oggi: ${desired.size}${afterClose ? " (chiusura 20:15)" : ""}`,
+    `[MEDISTUDIO] Medici attivi oggi: ${desired.size}${afterClose ? " (chiusura 19:50)" : ""}`,
   );
 }
 

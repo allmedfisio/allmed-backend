@@ -12,14 +12,15 @@
  * la `Z` finale.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.CLINIC_CLOSING_MINUTES = void 0;
+exports.COMPLETED_CLEANUP_MINUTES = exports.DOCTORS_CLOSING_MINUTES = void 0;
 exports.toLocalIso = toLocalIso;
 exports.toDateOnly = toDateOnly;
 exports.toUtcIso = toUtcIso;
 exports.normalizeAppointmentTime = normalizeAppointmentTime;
 exports.todayInRome = todayInRome;
 exports.romeMinutesOfDay = romeMinutesOfDay;
-exports.isClosingTimeReached = isClosingTimeReached;
+exports.isDoctorsClosingTimeReached = isDoctorsClosingTimeReached;
+exports.isCompletedCleanupTimeReached = isCompletedCleanupTimeReached;
 exports.isUuid = isUuid;
 // Accetta anche i secondi frazionari e un eventuale suffisso di fuso
 // (`Z` o `+02:00`) prodotto da ion-datetime/JS. I componenti wall-clock
@@ -103,11 +104,22 @@ function romeMinutesOfDay(now = new Date()) {
     const minute = Number((_d = (_c = parts.find((p) => p.type === "minute")) === null || _c === void 0 ? void 0 : _c.value) !== null && _d !== void 0 ? _d : 0);
     return hour * 60 + minute;
 }
-/** La clinica chiude alle 20:00; alle 20:15 si chiude la giornata. */
-exports.CLINIC_CLOSING_MINUTES = 20 * 60 + 15;
-/** Vero dalle 20:15 fino a mezzanotte (ora Europe/Rome). */
-function isClosingTimeReached(now = new Date()) {
-    return romeMinutesOfDay(now) >= exports.CLINIC_CLOSING_MINUTES;
+/**
+ * Orari di fine giornata (Europe/Rome):
+ * - 19:50: disattivazione automatica dei medici e chiusura delle visite
+ *   ancora `in_visita` (l'ultimo paziente passa a `completato`);
+ * - 20:15: pulizia dei pazienti `completato` (eliminati se hanno un
+ *   prossimo appuntamento, altrimenti archiviati per il follow-up).
+ */
+exports.DOCTORS_CLOSING_MINUTES = 19 * 60 + 50;
+exports.COMPLETED_CLEANUP_MINUTES = 20 * 60 + 15;
+/** Vero dalle 19:50 (Europe/Rome). */
+function isDoctorsClosingTimeReached(now = new Date()) {
+    return romeMinutesOfDay(now) >= exports.DOCTORS_CLOSING_MINUTES;
+}
+/** Vero dalle 20:15 (Europe/Rome). */
+function isCompletedCleanupTimeReached(now = new Date()) {
+    return romeMinutesOfDay(now) >= exports.COMPLETED_CLEANUP_MINUTES;
 }
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Gli ID AllMedDB sono UNIQUEIDENTIFIER: evita errori SQL su input arbitrari. */

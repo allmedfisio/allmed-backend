@@ -409,9 +409,9 @@ function syncActiveDoctors(medici) {
     return __awaiter(this, void 0, void 0, function* () {
         var _a, _b;
         const today = (0, dates_1.todayInRome)();
-        // Dalle 20:15 la giornata è chiusa: nessun medico va (ri)attivato fino al
-        // giorno successivo, quando il sync riparte dai turni del nuovo giorno.
-        const afterClose = (0, dates_1.isClosingTimeReached)();
+        // Dalle 19:50 la giornata è chiusa per i medici: nessuno va (ri)attivato
+        // fino al giorno successivo, quando il sync riparte dai turni del nuovo giorno.
+        const afterClose = (0, dates_1.isDoctorsClosingTimeReached)();
         const presenze = yield readPresenze(today);
         const apptDoctors = yield readAppointmentDoctorIds(today);
         const eligible = new Map();
@@ -450,7 +450,7 @@ function syncActiveDoctors(medici) {
             }
         }
         if (!APPLY) {
-            console.log(`[DRY] medici attivi oggi: ${desired.size}${afterClose ? " (dopo chiusura 20:15)" : ""}`);
+            console.log(`[DRY] medici attivi oggi: ${desired.size}${afterClose ? " (dopo chiusura 19:50)" : ""}`);
             return;
         }
         const rows = yield (0, db_1.query)(`SELECT id, name, study, medistudio_doctor_id, active, manual,
@@ -501,7 +501,7 @@ function syncActiveDoctors(medici) {
             }
         }
         // Disattiva chi non è più in turno oggi (salvo manuali di oggi).
-        // Dopo le 20:15 disattiva tutti, compresi i manuali aggiunti in giornata.
+        // Dalle 19:50 disattiva tutti, compresi i manuali aggiunti in giornata.
         for (const r of rows) {
             if (!r.active)
                 continue;
@@ -520,7 +520,7 @@ function syncActiveDoctors(medici) {
               updated_at = SYSUTCDATETIME()
         WHERE id = @id`, { id: r.id });
         }
-        console.log(`[MEDISTUDIO] Medici attivi oggi: ${desired.size}${afterClose ? " (chiusura 20:15)" : ""}`);
+        console.log(`[MEDISTUDIO] Medici attivi oggi: ${desired.size}${afterClose ? " (chiusura 19:50)" : ""}`);
     });
 }
 function toAllMed(row, provisional, reminder) {

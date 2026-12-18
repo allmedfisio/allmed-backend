@@ -183,7 +183,7 @@ Nessun valore è versionato: `.env`, `firebase-key.json` e `src/firebase-key.jso
 | `OPENWA_API_KEY` | sì per WhatsApp | Header `X-API-Key` verso OpenWA. |
 | `OPENWA_SESSION_ID` | sì per WhatsApp | ID della sessione WhatsApp da usare per l'invio. |
 | `WHATSAPP_SCHEDULER_DISABLED` | no | `1` spegne lo scheduler dell'invio automatico recensioni (solo test locali). Default: attivo. |
-| `DAY_ROLLOVER_DISABLED` | no | `1` spegne la chiusura automatica di fine giornata (medici e visite alle 20:15 Europe/Rome, solo test locali). Default: attivo. |
+| `DAY_ROLLOVER_DISABLED` | no | `1` spegne la chiusura automatica di fine giornata (medici e visite alle 19:50, pulizia completati alle 20:15 Europe/Rome; solo test locali). Default: attivo. |
 
 Senza `OPENWA_API_KEY` o `OPENWA_SESSION_ID` il resto del gestionale funziona: solo
 l'invio WhatsApp risponde `503` con l'anteprima del messaggio.
@@ -288,18 +288,25 @@ telefono presente, `sms_optout = 0`, non provvisori e non promemoria; invia con 
 `sendReviewMessage` dell'invio manuale (link `PUBLIC_TRACKING_BASE_URL` o
 `BACKEND_PUBLIC_URL`) e a invio riuscito valorizza `patients.whatsapp_sent_at` (icona verde
 in segreteria). Ogni fallimento incrementa `whatsapp_attempts`. Gli invii partono solo
-**dalle 08:00 alle 20:15 (Europe/Rome)**. Alle **20:15** viene chiusa l'eventuale visita
-ancora in corso e inviato subito l'ultimo blocco di messaggi in coda, senza attendere i
-10 minuti; dopo le 20:15 si riprende la mattina alle 08:00.
+**dalle 08:00 alle 20:15 (Europe/Rome, 20:15 escluso)**. I medici e l'ultima visita vengono
+chiusi **alle 19:50**: l'ultimo paziente passa a `completato` in tempo utile perché la
+recensione parta 10 minuti dopo (intorno alle 20:00), prima che il telefono possa essere
+spento. Dalle 20:15 si riprende la mattina alle 08:00.
 
 **Fine giornata** (`src/day-rollover.ts`): avviato con il backend salvo
-`DAY_ROLLOVER_DISABLED=1`; la clinica chiude alle 20:00, quindi **alle 20:15
-(Europe/Rome)** disattiva tutti i medici ancora attivi e porta a `completato` i pazienti
-ancora `in_visita` (con `completed_at` valorizzato), così l'ultimo paziente della
-giornata compare in "Visite completate". Azzera anche `doctors.last_patient` quando il
-medico non ha più pazienti in visita, così in segreteria non resta un nome vecchio. I medici non vanno rimossi a fine giornata: il
-sync li riattiva il giorno dopo in base ai turni e, dopo le 20:15, non riattiva nessuno
-fino al giorno successivo.
+`DAY_ROLLOVER_DISABLED=1`; la clinica chiude alle 20:00.
+- **Alle 19:50 (Europe/Rome)** disattiva tutti i medici ancora attivi e porta a `completato`
+  i pazienti ancora `in_visita` (con `completed_at` valorizzato), così l'ultimo paziente
+  della giornata compare in "Visite completate" e la recensione WhatsApp parte 10 minuti
+  dopo. Azzera `doctors.last_patient` quando il medico non ha più pazienti in visita. I
+  medici non vanno rimossi a fine giornata: il sync li riattiva il giorno dopo in base ai
+  turni e, dalle 19:50, non riattiva nessuno fino al giorno successivo.
+- **Alle 20:15 (Europe/Rome)** svuota "Visite completate": elimina i pazienti `completato`
+  che hanno ancora un prossimo appuntamento (un'altra riga futura in `dbo.patients`, stesso
+  `medistudio_patient_id`, codice fiscale o nome normalizzato) e archivia (`in_archivio`,
+  `last_visit_date = oggi`) quelli senza prossimi appuntamenti, come il pulsante del
+  follow-up. I promemoria e gli appuntamenti annullati non contano come prossimo
+  appuntamento.
 
 ### Diagnostica
 
@@ -412,9 +419,11 @@ prenotato ──arrive──▶ in_attesa ──call──▶ in_visita ──(c
 ```
 
 Quando la chiamata completa il precedente `in_visita` imposta `completed_at`; lo
-scheduler WhatsApp invia la recensione 10 minuti dopo. `assigned_number` è globale
-e progressivo: lo assegna la sequenza `dbo.PatientNumberSeq`, in modo atomico, al
-momento dell'inserimento (per gli `in_attesa`).
+scheduler WhatsApp invia la recensione 10 minuti dopo. Alle 19:50 l'ultimo paziente
+`in_visita` viene completato d'ufficio e alle 20:15 i `completato` vengono eliminati se
+hanno un prossimo appuntamento o archiviati per il follow-up se non ne hanno.
+`assigned_number` è globale e progressivo: lo assegna la sequenza `dbo.PatientNumberSeq`,
+in modo atomico, al momento dell'inserimento (per gli `in_attesa`).
 
 **Ora e fuso**
 
@@ -679,7 +688,8 @@ src/
   db.ts                 pool SQL Server, query parametrizzate, transazioni
   realtime.ts           polling SQL e payload per ruolo
   medistudio-sync.ts    sync agenda e medici attivi da Medistudio (PresenzeMedici + fallback)
-  whatsapp-scheduler.ts invio automatico recensioni 10 min dopo il completamento
+  day-rollover.ts       chiusura giornata: medici/visite alle 19:50, pulizia completati alle 20:15
+  whatsapp-scheduler.ts invio automatico recensioni 10 min dopo il completamento (08:00-20:15)
   middleware/
     rateLimit.ts        limiter login, API e WhatsApp
   lib/

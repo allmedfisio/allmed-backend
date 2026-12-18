@@ -105,12 +105,26 @@ export function romeMinutesOfDay(now: Date = new Date()): number {
   return hour * 60 + minute;
 }
 
-/** La clinica chiude alle 20:00; alle 20:15 si chiude la giornata. */
-export const CLINIC_CLOSING_MINUTES = 20 * 60 + 15;
+/**
+ * Orari di fine giornata (Europe/Rome):
+ * - 19:50: disattivazione automatica dei medici e chiusura delle visite
+ *   ancora `in_visita` (l'ultimo paziente passa a `completato`);
+ * - 20:15: pulizia dei pazienti `completato` (eliminati se hanno un
+ *   prossimo appuntamento, altrimenti archiviati per il follow-up).
+ */
+export const DOCTORS_CLOSING_MINUTES = 19 * 60 + 50;
+export const COMPLETED_CLEANUP_MINUTES = 20 * 60 + 15;
 
-/** Vero dalle 20:15 fino a mezzanotte (ora Europe/Rome). */
-export function isClosingTimeReached(now: Date = new Date()): boolean {
-  return romeMinutesOfDay(now) >= CLINIC_CLOSING_MINUTES;
+/** Vero dalle 19:50 (Europe/Rome). */
+export function isDoctorsClosingTimeReached(now: Date = new Date()): boolean {
+  return romeMinutesOfDay(now) >= DOCTORS_CLOSING_MINUTES;
+}
+
+/** Vero dalle 20:15 (Europe/Rome). */
+export function isCompletedCleanupTimeReached(
+  now: Date = new Date(),
+): boolean {
+  return romeMinutesOfDay(now) >= COMPLETED_CLEANUP_MINUTES;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
